@@ -175,7 +175,11 @@ def main() -> None:
         if len(ids) == 1 and ids[0] not in stop_ids:
             stop_ids.append(int(ids[0]))
 
-    model_kwargs: dict[str, Any] = {"trust_remote_code": True, "low_cpu_mem_usage": True}
+    model_kwargs: dict[str, Any] = {
+        "trust_remote_code": True,
+        "low_cpu_mem_usage": True,
+        "use_kernels": False,
+    }
     if args.load_in_4bit:
         model_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,

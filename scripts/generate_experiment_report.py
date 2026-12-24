@@ -36,7 +36,7 @@ def _plot_benchmark_comparison(suites: list[dict[str, Any]], out_png: Path) -> N
     metrics_spec = [
         ("tool_sandbox_id", "pass_at_1", "ToolSandbox ID Pass@1"),
         ("tool_sandbox_ood", "pass_at_1", "ToolSandbox OOD Pass@1"),
-        ("tool_sandbox_id", "avg_format_valid_ratio", "ID Format Valid"),
+        ("tool_sandbox_id", "format_valid_ratio", "ID Format Valid"),
         ("tool_sandbox_id", "error_recovery_rate", "ID Error Recovery"),
     ]
 
@@ -47,7 +47,8 @@ def _plot_benchmark_comparison(suites: list[dict[str, Any]], out_png: Path) -> N
         vals = []
         for s in suites:
             b = s.get("benchmarks", {}).get(bkey) or {}
-            vals.append(float(b.get(mkey, 0.0)) * 100.0)
+            v = b.get(mkey)
+            vals.append(float(v) * 100.0 if v is not None else 0.0)
         x = range(len(labels))
         bars = ax.bar(x, vals, color=[colors[i % len(colors)] for i in range(len(labels))], width=0.58)
         ax.set_title(title, fontsize=10, fontweight="bold")
@@ -229,15 +230,15 @@ def main() -> None:
             return f"**{d['pass_at_1']*100:.1f}%** / `{d['avg_score']:.3f}`"
 
         def _fmt_pct(d: dict[str, Any], key: str) -> str:
-            if not d or key not in d:
+            if not d or d.get(key) is None:
                 return "-"
-            return f"`{d[key]*100:.1f}%`"
+            return f"`{float(d[key])*100:.1f}%`"
 
         gsm_str = f"`{gsm['accuracy']*100:.1f}%` ({gsm['passed']}/{gsm['total']})" if gsm else "-"
         lines.append(
             f"| `{s['tag']}` | {_fmt_pair(ts_id)} | {_fmt_pair(ts_ood)} | "
             f"{_fmt_pct(r_id, 'pass_at_1')} | {_fmt_pct(r_ood, 'pass_at_1')} | "
-            f"{_fmt_pct(ts_id, 'avg_format_valid_ratio')} | {_fmt_pct(ts_id, 'error_recovery_rate')} | "
+            f"{_fmt_pct(ts_id, 'format_valid_ratio')} | {_fmt_pct(ts_id, 'error_recovery_rate')} | "
             f"{_fmt_pct(ts_id, 'side_effect_violation_rate')} | {gsm_str} |"
         )
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -37,16 +38,44 @@ from agent_posttrain.envs.research import (
 )
 from agent_posttrain.eval import load_tasks_from_jsonl
 from agent_posttrain.harness import AgentRunner
+from agent_posttrain.protocol.parser import parse_assistant_turn
 from agent_posttrain.protocol.schema import Trajectory
-from agent_posttrain.rewards import RewardConfig
+from agent_posttrain.rewards import RewardConfig, compute_trajectory_reward
+
+
+_FIRST_ACTION_RE = re.compile(r"(<tool_call>|<answer>)", re.IGNORECASE)
+
+
+def _repair_unclosed_think_in_trajectory(traj: Trajectory, reward_config: RewardConfig) -> Trajectory:
+    """
+    针对 Non-Thinking 模型（如 Qwen3-4B-Instruct-2507）在 `--prefill-think` 采样时常漏写闭合 `</think>` 的现象：
+    仅在数据采样清洗期（严禁用于评测期！）对以 `<think>` 开头、后续存在合法 `<tool_call>` 或 `<answer>`、
+    但缺少 `</think>` 的轮次，在首个 `<tool_call>` / `<answer>` 前无损插入 `</think>\\n` 并重解析。
+    """
+    changed = False
+    for step in traj.steps:
+        raw = step.assistant_raw
+        if "<think>" in raw and "</think>" not in raw:
+            m = _FIRST_ACTION_RE.search(raw)
+            if m:
+                think_body = raw[: m.start()].rstrip()
+                action_body = raw[m.start() :]
+                new_raw = f"{think_body}\n</think>\n{action_body}"
+                step.assistant_raw = new_raw
+                step.parsed = parse_assistant_turn(new_raw, turn_idx=step.turn_idx)
+                changed = True
+    if changed:
+        traj.reward = compute_trajectory_reward(traj, reward_config)
+    return traj
 
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
 TEACHER_DISTILL_SUFFIX = (
     "\n\n[Teacher 轨迹生成硬性约束]\n"
     "1. 每一轮回复必须严格以 `<think>` 开头、以 `</tool_call>` 或 `</answer>` 结尾。\n"
-    "2. 严禁臆测尚未通过只读工具查到的 user_id / order_id / product_id；每轮只调用参数已确定的工具，调用后立即停止等待真实 `<tool_response>`。\n"
-    "3. 单轮禁止同时输出 `<tool_call>` 与 `<answer>`；若收到错误码，请在 `<think>` 中分析报错原因后再采取合规替代方案。"
+    "2. 严禁臆测尚未通过只读工具查到的 user_id / order_id / product_id 或事实知识；每轮只调用参数已确定的工具，调用后立即停止等待真实 `<tool_response>`。\n"
+    "3. 单轮禁止同时输出 `<tool_call>` 与 `<answer>`；若收到错误码，请在 `<think>` 中分析报错原因后再采取合规替代方案。\n"
+    "4. 若为英文问答/多跳检索任务，最终 `<answer>...</answer>` 内只放最简洁精准的实体名、Yes/No 或精确数字，不要附带多余解释长句。"
 )
 
 
@@ -76,6 +105,16 @@ def main() -> None:
     parser.add_argument("--model", default=None, help="Teacher 模型名（magpie 默认 auto/deepseek-v4.1-flash；local_hf 默认 Qwen/Qwen3-8B）")
     parser.add_argument("--load-in-4bit", action="store_true", help="local_hf 模式下启用 bitsandbytes 4-bit NF4 量化")
     parser.add_argument("--enable-thinking", choices=["auto", "true", "false"], default="auto", help="local_hf 模式下透传 enable_thinking")
+    parser.add_argument(
+        "--prefill-think",
+        action="store_true",
+        help="local_hf 采样时在 assistant 头部预填 `<think>\\n` 激发 Non-Thinking 基座输出显式思维链（仅用于 On-Policy RFT 采样）",
+    )
+    parser.add_argument(
+        "--repair-unclosed-think",
+        action="store_true",
+        help="采样后清洗：对以 `<think>` 开头且含 `<tool_call>`/`<answer>` 但漏写 `</think>` 的轮次无损补全闭合标签（绝不用于评测）",
+    )
     parser.add_argument("--base-url", default=None, help="OpenAI 兼容接口地址（magpie 默认读 MAGPIE_BASE_URL）")
     parser.add_argument("--api-key-env", default=None, help="API Key 环境变量名（magpie 默认 MAGPIE_API_KEY）")
     parser.add_argument("--env-file", default=str(project_root / ".env"))
@@ -153,6 +192,11 @@ def main() -> None:
     accepted_done: Counter[str] = Counter()
     if args.resume and raw_path.exists():
         existing_trajs = _load_existing_raw(raw_path)
+        if args.repair_unclosed_think:
+            existing_trajs = [_repair_unclosed_think_in_trajectory(t, reward_cfg) for t in existing_trajs]
+            with raw_path.open("w", encoding="utf-8") as rf:
+                for t in existing_trajs:
+                    rf.write(t.model_dump_json() + "\n")
         for t in existing_trajs:
             attempts_done[t.task_id] += 1
             ok, _ = passes_rejection_gate(t, config=rft_cfg, reward_config=reward_cfg)
@@ -176,6 +220,7 @@ def main() -> None:
                 max_tokens=args.max_tokens,
                 stop=["<tool_response>"],
                 enable_thinking=thinking_flag,
+                prefill_assistant_prefix="<think>\n" if args.prefill_think else None,
                 system_prompt_suffix=TEACHER_DISTILL_SUFFIX,
             )
         )
@@ -250,6 +295,9 @@ def main() -> None:
                 continue
             finally:
                 env.close()
+
+            if args.repair_unclosed_think:
+                traj = _repair_unclosed_think_in_trajectory(traj, reward_cfg)
 
             traj.metadata["teacher_model"] = args.model
             traj.metadata["sample_attempt"] = already_att + attempt_i

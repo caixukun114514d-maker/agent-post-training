@@ -33,6 +33,14 @@ from agent_posttrain.eval import load_tasks_from_jsonl, run_evaluation
 from agent_posttrain.rewards import RewardConfig
 
 
+def _fmt_opt_pct(val: float | None) -> str:
+    return f"`{val * 100:.2f}%`" if val is not None else "N/A"
+
+
+def _fmt_plain_pct(val: float | None) -> str:
+    return f"{val * 100:.2f}%" if val is not None else "N/A"
+
+
 def main() -> None:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description="单次加载本地模型运行全套 7 项统一基准评测")
@@ -98,8 +106,8 @@ def main() -> None:
         results["benchmarks"]["tool_sandbox_id"] = s_ts_id.model_dump()
         print(
             f"  -> ToolSandbox-ID: Pass@1={s_ts_id.pass_at_1*100:.2f}% | AvgScore={s_ts_id.avg_score:.4f} | "
-            f"Format={s_ts_id.avg_format_valid_ratio*100:.2f}% | Recovery={s_ts_id.error_recovery_rate*100:.2f}% | "
-            f"SideEffectViol={s_ts_id.side_effect_violation_rate*100:.2f}%",
+            f"Format={_fmt_plain_pct(s_ts_id.format_valid_ratio)} | Recovery={_fmt_plain_pct(s_ts_id.error_recovery_rate)} | "
+            f"SideEffectViol={_fmt_plain_pct(s_ts_id.side_effect_violation_rate)}",
             flush=True,
         )
 
@@ -122,8 +130,8 @@ def main() -> None:
         results["benchmarks"]["tool_sandbox_ood"] = s_ts_ood.model_dump()
         print(
             f"  -> ToolSandbox-OOD: Pass@1={s_ts_ood.pass_at_1*100:.2f}% | AvgScore={s_ts_ood.avg_score:.4f} | "
-            f"Format={s_ts_ood.avg_format_valid_ratio*100:.2f}% | Recovery={s_ts_ood.error_recovery_rate*100:.2f}% | "
-            f"SideEffectViol={s_ts_ood.side_effect_violation_rate*100:.2f}%",
+            f"Format={_fmt_plain_pct(s_ts_ood.format_valid_ratio)} | Recovery={_fmt_plain_pct(s_ts_ood.error_recovery_rate)} | "
+            f"SideEffectViol={_fmt_plain_pct(s_ts_ood.side_effect_violation_rate)}",
             flush=True,
         )
 
@@ -161,7 +169,7 @@ def main() -> None:
             results["benchmarks"]["research_id"] = s_res_id.model_dump()
             print(
                 f"  -> Research-ID: Pass@1={s_res_id.pass_at_1*100:.2f}% | AvgScore={s_res_id.avg_score:.4f} | "
-                f"Format={s_res_id.avg_format_valid_ratio*100:.2f}%",
+                f"Format={s_res_id.format_valid_ratio*100:.2f}%",
                 flush=True,
             )
 
@@ -184,7 +192,7 @@ def main() -> None:
             results["benchmarks"]["research_ood"] = s_res_ood.model_dump()
             print(
                 f"  -> Research-OOD: Pass@1={s_res_ood.pass_at_1*100:.2f}% | AvgScore={s_res_ood.avg_score:.4f} | "
-                f"Format={s_res_ood.avg_format_valid_ratio*100:.2f}%",
+                f"Format={s_res_ood.format_valid_ratio*100:.2f}%",
                 flush=True,
             )
 
@@ -255,8 +263,8 @@ def main() -> None:
             continue
         lines.append(
             f"| **{label}** | {b['total_tasks']} | **{b['pass_at_1']*100:.2f}%** | `{b['avg_score']:.4f}` | "
-            f"`{b['avg_format_valid_ratio']*100:.2f}%` | `{b['error_recovery_rate']*100:.2f}%` | "
-            f"`{b['duplicate_call_rate']*100:.2f}%` | `{b['side_effect_violation_rate']*100:.2f}%` |"
+            f"{_fmt_opt_pct(b.get('format_valid_ratio'))} | {_fmt_opt_pct(b.get('error_recovery_rate'))} | "
+            f"{_fmt_opt_pct(b.get('duplicate_call_rate'))} | {_fmt_opt_pct(b.get('side_effect_violation_rate'))} |"
         )
     ext = results["benchmarks"].get("external")
     if ext:

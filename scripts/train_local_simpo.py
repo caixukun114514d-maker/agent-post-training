@@ -111,7 +111,11 @@ def main() -> None:
         raise SystemExit("[ERROR] 未加载到有效 SimPO 偏好对。")
     print(f"[SimPO] 有效多轮偏好对: {len(pairs)} / {len(raw_pairs)}", flush=True)
 
-    model_kwargs: dict[str, Any] = {"trust_remote_code": True, "low_cpu_mem_usage": True}
+    model_kwargs: dict[str, Any] = {
+        "trust_remote_code": True,
+        "low_cpu_mem_usage": True,
+        "use_kernels": False,
+    }
     if args.load_in_4bit:
         model_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -156,6 +160,7 @@ def main() -> None:
         acc_win = 0
         acc_n = 0
 
+        num_full_batches = (len(ep_pairs) // args.grad_accum) * args.grad_accum
         for idx, item in enumerate(ep_pairs, start=1):
             c_lp = _avg_assistant_logprob(model, item["c_ids"], item["c_mask"], device)
             r_lp = _avg_assistant_logprob(model, item["r_ids"], item["r_mask"], device)
@@ -163,7 +168,7 @@ def main() -> None:
             simpo_loss = -F.logsigmoid(args.beta * margin - args.gamma)
             loss = simpo_loss + args.sft_nll_coef * (-c_lp)
 
-            denom = args.grad_accum if (idx % args.grad_accum == 0 or (len(ep_pairs) - idx) >= args.grad_accum) else (len(ep_pairs) % args.grad_accum or args.grad_accum)
+            denom = args.grad_accum if idx <= num_full_batches else (len(ep_pairs) - num_full_batches)
             (loss / float(denom)).backward()
 
             acc_loss += float(loss.detach().item())

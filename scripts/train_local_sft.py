@@ -137,6 +137,7 @@ def main() -> None:
     model_kwargs: dict[str, Any] = {
         "trust_remote_code": True,
         "low_cpu_mem_usage": True,
+        "use_kernels": False,
     }
     if args.load_in_4bit:
         model_kwargs["quantization_config"] = BitsAndBytesConfig(
@@ -199,6 +200,7 @@ def main() -> None:
         accum_count = 0
         accum_sup_tokens = 0
 
+        num_full_batches = (len(epoch_samples) // args.grad_accum) * args.grad_accum
         for idx, sample in enumerate(epoch_samples, start=1):
             input_ids = torch.tensor([sample["input_ids"]], dtype=torch.long, device=device)
             labels = torch.tensor([sample["labels"]], dtype=torch.long, device=device)
@@ -213,9 +215,8 @@ def main() -> None:
                 ignore_index=-100,
             )
 
-            # 按真实累计步数缩放，防止尾部小批梯度放大
-            remaining_in_epoch = len(epoch_samples) - idx
-            denom = args.grad_accum if (idx % args.grad_accum == 0 or remaining_in_epoch >= args.grad_accum) else (len(epoch_samples) % args.grad_accum or args.grad_accum)
+            # 按当前累积窗口真实样本数缩放，确保满批与尾批梯度尺度完全一致
+            denom = args.grad_accum if idx <= num_full_batches else (len(epoch_samples) - num_full_batches)
             scaled_loss = loss / float(denom)
             scaled_loss.backward()
 

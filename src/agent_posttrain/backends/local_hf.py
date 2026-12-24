@@ -23,6 +23,7 @@ class LocalTransformersConfig(BaseModel):
     max_tokens: int = 1024
     stop: list[str] | None = Field(default_factory=lambda: ["<tool_response>"])
     enable_thinking: bool | None = None
+    prefill_assistant_prefix: str | None = None
     system_prompt_suffix: str | None = None
     trust_remote_code: bool = True
 
@@ -61,6 +62,7 @@ class LocalTransformersBackend:
         model_kwargs: dict[str, Any] = {
             "trust_remote_code": config.trust_remote_code,
             "low_cpu_mem_usage": True,
+            "use_kernels": False,
         }
         if config.load_in_4bit:
             from transformers import BitsAndBytesConfig
@@ -121,10 +123,13 @@ class LocalTransformersBackend:
             kwargs["enable_thinking"] = self.config.enable_thinking
 
         try:
-            return str(self.tokenizer.apply_chat_template(req_messages, **kwargs))
+            rendered = str(self.tokenizer.apply_chat_template(req_messages, **kwargs))
         except TypeError:
             kwargs.pop("enable_thinking", None)
-            return str(self.tokenizer.apply_chat_template(req_messages, **kwargs))
+            rendered = str(self.tokenizer.apply_chat_template(req_messages, **kwargs))
+        if self.config.prefill_assistant_prefix and not rendered.endswith(self.config.prefill_assistant_prefix):
+            rendered = rendered + self.config.prefill_assistant_prefix
+        return rendered
 
     def _apply_stop_strings(self, text: str) -> str:
         if not self.config.stop:
@@ -185,7 +190,11 @@ class LocalTransformersBackend:
             if eos_str in text:
                 text = text.split(eos_str, 1)[0]
         text = self._apply_stop_strings(text).strip()
-        if prefilled_think and not text.lstrip().startswith("<think>"):
+        if self.config.prefill_assistant_prefix:
+            pref = self.config.prefill_assistant_prefix
+            if not text.lstrip().startswith(pref.strip()):
+                text = f"{pref}{text}"
+        elif prefilled_think and not text.lstrip().startswith("<think>"):
             text = f"<think>\n{text}"
         return text
 
