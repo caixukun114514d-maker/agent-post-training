@@ -7,7 +7,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from agent_posttrain.backends import OpenAICompatibleBackend, OpenAICompatibleConfig
+from agent_posttrain.backends import (
+    LocalTransformersBackend,
+    LocalTransformersConfig,
+    OpenAICompatibleBackend,
+    OpenAICompatibleConfig,
+)
 from agent_posttrain.eval import (
     GSM8KSample,
     build_bfcl_official_cli_commands,
@@ -175,8 +180,10 @@ def main() -> None:
         required=True,
     )
     parser.add_argument("--source", choices=["sample", "hf"], default="sample", help="数据来源（本地样例或 HF 完整集）")
-    parser.add_argument("--backend", choices=["openai", "mock"], default="openai")
-    parser.add_argument("--model", default="Qwen/Qwen2.5-3B-Instruct")
+    parser.add_argument("--backend", choices=["openai", "local_hf", "mock"], default="openai")
+    parser.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
+    parser.add_argument("--adapter-path", default=None)
+    parser.add_argument("--load-in-4bit", action="store_true")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--limit", type=int, default=100)
@@ -190,10 +197,25 @@ def main() -> None:
             print(c)
         return
 
-    backend_to_close: OpenAICompatibleBackend | None = None
+    backend_to_close: Any = None
     model: ModelBackend
+    model_label = args.model
     if args.backend == "mock":
         model = _ExternalMockBackend()
+    elif args.backend == "local_hf":
+        backend_to_close = LocalTransformersBackend(
+            LocalTransformersConfig(
+                model=args.model,
+                adapter_path=args.adapter_path,
+                load_in_4bit=args.load_in_4bit,
+                temperature=0.0,
+                max_tokens=768,
+                stop=["<tool_response>"],
+            )
+        )
+        model = backend_to_close
+        if args.adapter_path:
+            model_label = f"{args.model}+lora({Path(args.adapter_path).name})"
     else:
         backend_to_close = OpenAICompatibleBackend(
             OpenAICompatibleConfig(
@@ -209,7 +231,7 @@ def main() -> None:
         summary = run_external_benchmark(
             benchmark=args.benchmark,
             model=model,
-            model_name=args.model,
+            model_name=model_label,
             output_dir=args.output_dir,
             source=args.source,
             limit=args.limit,

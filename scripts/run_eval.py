@@ -4,9 +4,20 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from agent_posttrain.backends import OpenAICompatibleBackend, OpenAICompatibleConfig
+from agent_posttrain.backends import (
+    LocalTransformersBackend,
+    LocalTransformersConfig,
+    OpenAICompatibleBackend,
+    OpenAICompatibleConfig,
+)
 from agent_posttrain.data import load_dotenv_file
-from agent_posttrain.envs.research import get_sample_research_tasks
+from agent_posttrain.envs.research import (
+    BM25Retriever,
+    DenseVectorRetriever,
+    HybridRRFRetriever,
+    get_sample_research_tasks,
+    load_jsonl_corpus,
+)
 from agent_posttrain.envs.tool_sandbox import get_sample_tool_sandbox_tasks
 from agent_posttrain.eval import load_tasks_from_jsonl, run_evaluation
 from agent_posttrain.harness import ModelBackend
@@ -42,8 +53,13 @@ def main() -> None:
     parser.add_argument("--env", choices=["research", "tool_sandbox"], required=True, help="目标评测环境")
     parser.add_argument("--tasks", default=None, help="任务 JSONL 路径（留空则使用内置样例任务）")
     parser.add_argument("--corpus", default=None, help="环境 A 语料 JSONL 路径（可选）")
-    parser.add_argument("--backend", choices=["openai", "mock"], default="openai", help="模型后端类型")
-    parser.add_argument("--model", default="Qwen/Qwen2.5-3B-Instruct", help="模型名称")
+    parser.add_argument("--dense-index", default=None, help="环境 A FAISS 稠密索引目录（传入则启用 BM25+Dense RRF 混合检索）")
+    parser.add_argument("--dense-device", default="cpu", help="Dense 查询编码设备（本地同时跑大模型时建议 cpu 留足显存）")
+    parser.add_argument("--backend", choices=["openai", "local_hf", "mock"], default="openai", help="模型后端类型")
+    parser.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507", help="模型名称")
+    parser.add_argument("--adapter-path", default=None, help="local_hf 模式下可选挂载的 PEFT LoRA Adapter 目录")
+    parser.add_argument("--load-in-4bit", action="store_true", help="local_hf 模式下启用 bitsandbytes 4-bit NF4 量化")
+    parser.add_argument("--enable-thinking", choices=["auto", "true", "false"], default="auto", help="local_hf 模式下是否透传 enable_thinking")
     parser.add_argument("--base-url", default="https://api.openai.com/v1", help="OpenAI 兼容推理接口 Base URL")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY", help="读取 API Key 的环境变量名")
     parser.add_argument("--temperature", type=float, default=0.0, help="采样温度（基线主表建议 0.0）")
@@ -73,15 +89,36 @@ def main() -> None:
     )
 
     env_kwargs: dict[str, Any] = {}
-    if args.env == "research" and args.corpus:
-        env_kwargs["corpus_path"] = args.corpus
+    if args.env == "research":
+        if args.dense_index and args.corpus:
+            docs = load_jsonl_corpus(args.corpus)
+            bm25 = BM25Retriever(docs)
+            dense = DenseVectorRetriever.load(args.dense_index, docs, device=args.dense_device)
+            env_kwargs["retriever"] = HybridRRFRetriever(bm25, dense_search_fn=dense.search)
+        elif args.corpus:
+            env_kwargs["corpus_path"] = args.corpus
 
-    backend_to_close: OpenAICompatibleBackend | None = None
+    backend_to_close: Any = None
     backend_stats_fn = None
     model: ModelBackend
     if args.backend == "mock":
         model = _DummyBaselineMock()
         model_label = f"mock:{args.model}"
+    elif args.backend == "local_hf":
+        thinking_flag = None if args.enable_thinking == "auto" else (args.enable_thinking == "true")
+        lcfg = LocalTransformersConfig(
+            model=args.model,
+            adapter_path=args.adapter_path,
+            load_in_4bit=args.load_in_4bit,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+            stop=args.stop or ["<tool_response>"],
+            enable_thinking=thinking_flag,
+        )
+        backend_to_close = LocalTransformersBackend(lcfg)
+        model = backend_to_close
+        model_label = f"{args.model}+lora({Path(args.adapter_path).name})" if args.adapter_path else args.model
+        backend_stats_fn = lambda: backend_to_close.snapshot_stats().model_dump()
     else:
         extra_body = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else {}
         cfg = OpenAICompatibleConfig(

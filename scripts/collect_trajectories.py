@@ -14,7 +14,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from agent_posttrain.backends import OpenAICompatibleBackend, OpenAICompatibleConfig
+from agent_posttrain.backends import (
+    LocalTransformersBackend,
+    LocalTransformersConfig,
+    OpenAICompatibleBackend,
+    OpenAICompatibleConfig,
+)
 from agent_posttrain.data import (
     RejectionSamplingConfig,
     build_sft_and_dpo_exports,
@@ -23,6 +28,13 @@ from agent_posttrain.data import (
     write_jsonl,
 )
 from agent_posttrain.envs import create_env
+from agent_posttrain.envs.research import (
+    BM25Retriever,
+    DenseVectorRetriever,
+    HybridRRFRetriever,
+    ResearchEnv,
+    load_jsonl_corpus,
+)
 from agent_posttrain.eval import load_tasks_from_jsonl
 from agent_posttrain.harness import AgentRunner
 from agent_posttrain.protocol.schema import Trajectory
@@ -58,8 +70,12 @@ def main() -> None:
     parser.add_argument("--env", choices=["research", "tool_sandbox"], default="tool_sandbox")
     parser.add_argument("--tasks", required=True, help="仅传入 ID 训练集 JSONL（严禁传入 dev/ood！）")
     parser.add_argument("--corpus", default=None, help="环境 A 语料路径（可选）")
-    parser.add_argument("--preset", choices=["gemini", "magpie", "custom"], default="magpie")
-    parser.add_argument("--model", default=None, help="Teacher 模型名（magpie 默认 auto/deepseek-v4.1-flash）")
+    parser.add_argument("--dense-index", default=None, help="环境 A FAISS 索引目录（可选，启用 BM25+Dense 混合检索）")
+    parser.add_argument("--dense-device", default="cpu", help="Dense 查询编码设备")
+    parser.add_argument("--preset", choices=["gemini", "magpie", "local_hf", "custom"], default="magpie")
+    parser.add_argument("--model", default=None, help="Teacher 模型名（magpie 默认 auto/deepseek-v4.1-flash；local_hf 默认 Qwen/Qwen3-8B）")
+    parser.add_argument("--load-in-4bit", action="store_true", help="local_hf 模式下启用 bitsandbytes 4-bit NF4 量化")
+    parser.add_argument("--enable-thinking", choices=["auto", "true", "false"], default="auto", help="local_hf 模式下透传 enable_thinking")
     parser.add_argument("--base-url", default=None, help="OpenAI 兼容接口地址（magpie 默认读 MAGPIE_BASE_URL）")
     parser.add_argument("--api-key-env", default=None, help="API Key 环境变量名（magpie 默认 MAGPIE_API_KEY）")
     parser.add_argument("--env-file", default=str(project_root / ".env"))
@@ -95,7 +111,11 @@ def main() -> None:
     args = parser.parse_args()
 
     load_dotenv_file(args.env_file)
-    if args.preset == "magpie":
+    base_url = ""
+    api_key_env = "OPENAI_API_KEY"
+    if args.preset == "local_hf":
+        model_name = args.model or "Qwen/Qwen3-8B"
+    elif args.preset == "magpie":
         model_name = args.model or os.environ.get("MAGPIE_MODEL", "auto/deepseek-v4.1-flash")
         base_url = args.base_url or os.environ.get("MAGPIE_BASE_URL", "")
         api_key_env = args.api_key_env or "MAGPIE_API_KEY"
@@ -145,21 +165,48 @@ def main() -> None:
     if args.reasoning_effort and args.reasoning_effort.lower() != "none":
         extra_body["reasoning_effort"] = args.reasoning_effort
 
-    backend = OpenAICompatibleBackend(
-        OpenAICompatibleConfig(
-            model=args.model,
-            base_url=base_url,
-            api_key_env=api_key_env,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
-            stop=["<tool_response>"],
-            max_retries=5,
-            retry_base_delay_sec=2.0,
-            merge_reasoning_content=(args.merge_reasoning_content or args.preset == "magpie"),
-            system_prompt_suffix=TEACHER_DISTILL_SUFFIX,
-            extra_body=extra_body,
+    backend: Any
+    if args.preset == "local_hf":
+        thinking_flag = None if args.enable_thinking == "auto" else (args.enable_thinking == "true")
+        backend = LocalTransformersBackend(
+            LocalTransformersConfig(
+                model=args.model,
+                load_in_4bit=args.load_in_4bit,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                stop=["<tool_response>"],
+                enable_thinking=thinking_flag,
+                system_prompt_suffix=TEACHER_DISTILL_SUFFIX,
+            )
         )
-    )
+        # 本地单卡模型强制串行防显存争用
+        args.concurrency = 1
+    else:
+        backend = OpenAICompatibleBackend(
+            OpenAICompatibleConfig(
+                model=args.model,
+                base_url=base_url,
+                api_key_env=api_key_env,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                stop=["<tool_response>"],
+                max_retries=5,
+                retry_base_delay_sec=2.0,
+                merge_reasoning_content=(args.merge_reasoning_content or args.preset == "magpie"),
+                system_prompt_suffix=TEACHER_DISTILL_SUFFIX,
+                extra_body=extra_body,
+            )
+        )
+
+    shared_retriever: Any = None
+    if args.env == "research" and args.corpus:
+        docs = load_jsonl_corpus(args.corpus)
+        bm25 = BM25Retriever(docs)
+        if args.dense_index:
+            dense = DenseVectorRetriever.load(args.dense_index, docs, device=args.dense_device)
+            shared_retriever = HybridRRFRetriever(bm25, dense_search_fn=dense.search)
+        else:
+            shared_retriever = bm25
     runner = AgentRunner(max_turns=args.max_turns, reward_config=reward_cfg)
     write_lock = threading.Lock()
     new_trajs: list[Trajectory] = []
@@ -190,7 +237,10 @@ def main() -> None:
                 env_kwargs["transient_error_prob"] = args.transient_error_prob
                 env_kwargs["seed"] = 10000 + idx * 17 + attempt_i
 
-            env = create_env(args.env, **env_kwargs)
+            if args.env == "research" and shared_retriever is not None:
+                env = ResearchEnv(retriever=shared_retriever)
+            else:
+                env = create_env(args.env, **env_kwargs)
             try:
                 traj = runner.run_episode(env, task, backend)
             except Exception as exc:

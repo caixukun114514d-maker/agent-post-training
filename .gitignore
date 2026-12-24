@@ -15,6 +15,7 @@ data/benchmarks/
 data/corpus/
 data/research/
 data/tool_sandbox/
+data/eval_subsets/
 checkpoints/
 models/
 cache/

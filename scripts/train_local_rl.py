@@ -1,0 +1,410 @@
+"""
+本机 RTX 5070 12GB 轻量 Multi-Turn Online RLVR 训练脚本（支持五大论文算法无缝切换）：
+  --algo grpo | dr_grpo | dapo | gspo | gigpo
+功能闭环：
+1. 在真实 `ToolSandboxEnv` 中由当前在线策略模型进行每题 G 条多轮 Rollout（温度 T=1.0）
+2. 逐条轨迹通过确定性 SQLite Verifier 与分层 Reward 打分，并记录 RAGEN-2 坍塌监控面板
+3. 严格构造 Token 级 `response_mask`（仅 assistant 轮次为 1，`<tool_response>` 观测严格为 0）
+4. 计算对应论文算法的优势与裁剪策略损失，执行在线 LoRA 更新并实时保存曲线与最佳权重
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+from agent_posttrain.eval import load_tasks_from_jsonl
+from agent_posttrain.harness.masking import messages_to_qwen_token_loss_mask, trajectory_to_messages
+from agent_posttrain.protocol.schema import Trajectory
+from agent_posttrain.rewards import RewardConfig
+from agent_posttrain.rl import (
+    MultiTurnCollapseMonitor,
+    MultiTurnRolloutAdapter,
+    compute_dr_grpo_advantages,
+    compute_gigpo_advantages,
+    compute_gspo_policy_loss,
+    compute_overlong_reward_shaping,
+    compute_token_policy_loss,
+    compute_vanilla_grpo_advantages,
+    filter_dynamic_sampling_groups,
+)
+
+
+def _generate_one_turn(
+    model: Any,
+    tokenizer: Any,
+    messages: list[dict[str, str]],
+    *,
+    temperature: float,
+    max_new_tokens: int,
+    stop_ids: list[int],
+    device: torch.device,
+) -> str:
+    req = [
+        {"role": ("user" if m["role"] in {"tool", "observation"} else m["role"]), "content": m["content"]}
+        for m in messages
+    ]
+    prompt_text = str(tokenizer.apply_chat_template(req, tokenize=False, add_generation_prompt=True))
+    inputs = tokenizer(prompt_text, return_tensors="pt", add_special_tokens=False)
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+    prompt_len = int(inputs["input_ids"].shape[1])
+
+    with torch.inference_mode():
+        out_ids = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=(temperature > 0.0),
+            temperature=temperature if temperature > 0.0 else None,
+            top_p=0.95 if temperature > 0.0 else None,
+            eos_token_id=stop_ids,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+    new_ids = out_ids[0, prompt_len:].tolist()
+    text = tokenizer.decode(new_ids, skip_special_tokens=False)
+    for stop_s in ("<|im_end|>", "<|endoftext|>", "<tool_response>"):
+        if stop_s in text:
+            text = text.split(stop_s, 1)[0]
+    return text.strip()
+
+
+def _sequence_token_logprobs(
+    model: Any,
+    input_ids: list[int],
+    device: torch.device,
+    *,
+    grad_enabled: bool,
+) -> torch.Tensor:
+    ids_t = torch.tensor([input_ids], dtype=torch.long, device=device)
+    ctx = torch.enable_grad() if grad_enabled else torch.no_grad()
+    with ctx:
+        logits = model(input_ids=ids_t, attention_mask=torch.ones_like(ids_t)).logits[:, :-1, :]
+        target = ids_t[:, 1:]
+        lp = F.log_softmax(logits.float(), dim=-1)
+        tok_lp = lp.gather(-1, target.unsqueeze(-1)).squeeze(-1)
+    return tok_lp
+
+
+def _expand_gigpo_step_adv_to_tokens(
+    traj: Trajectory,
+    step_advs: list[float],
+    tokenizer: Any,
+    max_length: int,
+) -> tuple[list[int], list[int], list[float]]:
+    """构造带步级优势的 Token 序列，保证不同轮次的 assistant Token 各自获得对应的 GiGPO 步级优势。"""
+    msgs = trajectory_to_messages(traj, tool_role="user")
+    input_ids: list[int] = []
+    loss_mask: list[int] = []
+    adv_per_tok: list[float] = []
+    asst_idx = 0
+
+    for m in msgs:
+        role = m["role"]
+        header_ids = list(tokenizer.encode(f"<|im_start|>{role}\n", add_special_tokens=False))
+        body_ids = list(tokenizer.encode(f"{m['content']}<|im_end|>\n", add_special_tokens=False))
+
+        input_ids.extend(header_ids)
+        loss_mask.extend([0] * len(header_ids))
+        adv_per_tok.extend([0.0] * len(header_ids))
+
+        if role == "assistant":
+            val = step_advs[asst_idx] if asst_idx < len(step_advs) else 0.0
+            asst_idx += 1
+            input_ids.extend(body_ids)
+            loss_mask.extend([1] * len(body_ids))
+            adv_per_tok.extend([val] * len(body_ids))
+        else:
+            input_ids.extend(body_ids)
+            loss_mask.extend([0] * len(body_ids))
+            adv_per_tok.extend([0.0] * len(body_ids))
+
+    return input_ids[:max_length], loss_mask[:max_length], adv_per_tok[:max_length]
+
+
+def main() -> None:
+    root = Path(__file__).resolve().parents[1]
+    parser = argparse.ArgumentParser(description="本机多轮在线 RLVR 训练脚本（GRPO / Dr.GRPO / DAPO / GSPO / GiGPO）")
+    parser.add_argument("--algo", choices=["grpo", "dr_grpo", "dapo", "gspo", "gigpo"], default="dapo")
+    parser.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
+    parser.add_argument("--sft-adapter", default=None, help="冷启动 SFT Adapter 路径（留空则为 Pure RL 对照）")
+    parser.add_argument("--tasks", required=True, help="RL 训练集 JSONL（推荐 rl_golden_pool.jsonl）")
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--load-in-4bit", action="store_true")
+    parser.add_argument("--steps", type=int, default=12, help="在线 RL 更新总步数")
+    parser.add_argument("--prompts-per-step", type=int, default=2, help="每步抽样题目数")
+    parser.add_argument("--group-size", type=int, default=4, help="每题组内采样轨迹数 G")
+    parser.add_argument("--ppo-epochs", type=int, default=1)
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--max-length", type=int, default=3584)
+    parser.add_argument("--max-turns", type=int, default=6)
+    parser.add_argument("--lr", type=float, default=1.5e-5)
+    parser.add_argument("--format-bonus-mode", choices=["always", "require_positive_outcome", "require_success"], default="require_positive_outcome")
+    parser.add_argument("--seed", type=int, default=2026)
+    args = parser.parse_args()
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    tasks = load_tasks_from_jsonl(args.tasks)
+    if not tasks:
+        raise SystemExit("[ERROR] RL 任务池为空")
+
+    reward_cfg = RewardConfig.from_yaml(root / "configs" / "protocol.yaml")
+    reward_cfg.format_bonus_mode = args.format_bonus_mode
+    adapter_env = MultiTurnRolloutAdapter(max_turns=args.max_turns, reward_config=reward_cfg)
+    monitor = MultiTurnCollapseMonitor()
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    stop_ids = [int(tokenizer.eos_token_id)]
+    for tag in ("<|im_end|>", "<tool_response>"):
+        ids = tokenizer.encode(tag, add_special_tokens=False)
+        if len(ids) == 1 and ids[0] not in stop_ids:
+            stop_ids.append(int(ids[0]))
+
+    model_kwargs: dict[str, Any] = {"trust_remote_code": True, "low_cpu_mem_usage": True}
+    if args.load_in_4bit:
+        model_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+        model_kwargs["device_map"] = "auto"
+    else:
+        model_kwargs["dtype"] = torch.bfloat16
+        model_kwargs["device_map"] = "cuda" if torch.cuda.is_available() else "cpu"
+
+    base = AutoModelForCausalLM.from_pretrained(args.model, **model_kwargs)
+    base.config.use_cache = False
+    if args.load_in_4bit:
+        base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=True)
+    else:
+        base.gradient_checkpointing_enable()
+
+    if args.sft_adapter:
+        model = PeftModel.from_pretrained(base, args.sft_adapter, is_trainable=True)
+    else:
+        lora_cfg = LoraConfig(
+            r=32,
+            lora_alpha=64,
+            lora_dropout=0.05,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(base, lora_cfg)
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
+    device = next(model.parameters()).device
+
+    log_path = out_dir / "rl_history.jsonl"
+    if log_path.exists():
+        log_path.unlink()
+
+    rng = random.Random(args.seed)
+    t0 = time.perf_counter()
+
+    for step in range(1, args.steps + 1):
+        batch_tasks = rng.sample(tasks, k=min(args.prompts_per_step, len(tasks)))
+        trajs: list[Trajectory] = []
+
+        # Stage 1: 在线多轮 Rollout（切 eval + 开 KV Cache 加速）
+        model.eval()
+        model.config.use_cache = True
+        for task in batch_tasks:
+            for _ in range(args.group_size):
+                sess = adapter_env.start_session(task)
+                try:
+                    while not sess.done:
+                        reply = _generate_one_turn(
+                            model,
+                            tokenizer,
+                            sess.messages,
+                            temperature=args.temperature,
+                            max_new_tokens=args.max_tokens,
+                            stop_ids=stop_ids,
+                            device=device,
+                        )
+                        sess.step(reply)
+                    trajs.append(sess.finalize())
+                finally:
+                    sess.close()
+
+        # Stage 2: RAGEN-2 坍塌监控与奖励统计
+        diag = monitor.evaluate_step(step=step, trajectories=trajs)
+        raw_rewards = torch.tensor(
+            [t.reward.total if t.reward else 0.0 for t in trajs], dtype=torch.float32
+        )
+        group_ids = [t.task_id for t in trajs]
+
+        def _tok_fn(s: str) -> list[int]:
+            return list(tokenizer.encode(s, add_special_tokens=False))
+
+        encoded_seqs = []
+        resp_lens = []
+        for t in trajs:
+            ids, mask = messages_to_qwen_token_loss_mask(trajectory_to_messages(t, tool_role="user"), _tok_fn)
+            ids = ids[: args.max_length]
+            mask = mask[: args.max_length]
+            encoded_seqs.append((ids, mask))
+            resp_lens.append(sum(mask))
+
+        # DAPO 软超长惩罚整形
+        if args.algo == "dapo":
+            rewards = compute_overlong_reward_shaping(
+                raw_rewards,
+                torch.tensor(resp_lens, dtype=torch.float32),
+                max_length=min(args.max_length, 2048),
+                cache_len=512,
+                penalty=0.15,
+            )
+        else:
+            rewards = raw_rewards
+
+        # DAPO Dynamic Sampling 动态过滤零方差无效组
+        if args.algo == "dapo":
+            kept_idx, dyn_stats = filter_dynamic_sampling_groups(rewards, group_ids)
+        else:
+            kept_idx = list(range(len(trajs)))
+            _, dyn_stats = filter_dynamic_sampling_groups(rewards, group_ids)
+
+        if not kept_idx:
+            rec = {
+                "step": step,
+                "algo": args.algo,
+                "skipped_zero_grad": True,
+                "diag": diag.model_dump(),
+                "dyn_stats": dyn_stats,
+                "elapsed_sec": round(time.perf_counter() - t0, 1),
+            }
+            with log_path.open("a", encoding="utf-8") as lf:
+                lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            print(
+                f"[RL:{args.algo}] step={step}/{args.steps} SKIPPED (全零方差组 zero_std={diag.zero_std_group_ratio:.2f}) | "
+                f"reward={diag.reward_mean:.3f} | outcome={diag.outcome_mean:.3f}",
+                flush=True,
+            )
+            continue
+
+        # 计算各算法优势
+        step_adv_table: list[list[float]] | None = None
+        if args.algo == "dr_grpo":
+            adv_all = compute_dr_grpo_advantages(rewards, group_ids)
+        elif args.algo == "gigpo":
+            anchors = [list(t.metadata.get("step_anchors") or []) for t in trajs]
+            adv_all, step_adv_table = compute_gigpo_advantages(rewards, group_ids, anchors)
+        else:
+            adv_all = compute_vanilla_grpo_advantages(rewards, group_ids)
+
+        # Stage 3: 缓存 old_logprobs（严格不带梯度）
+        old_lps: dict[int, torch.Tensor] = {}
+        for i in kept_idx:
+            ids_i, mask_i = encoded_seqs[i]
+            if sum(mask_i) == 0:
+                continue
+            old_lps[i] = _sequence_token_logprobs(model, ids_i, device, grad_enabled=False).detach()
+
+        # Stage 4: 在线策略更新（切 train + 关闭 KV Cache + 梯度检查点省显存）
+        model.config.use_cache = False
+        model.train()
+        loss_metrics_list = []
+
+        for _ in range(args.ppo_epochs):
+            optimizer.zero_grad(set_to_none=True)
+            valid_n = len(old_lps)
+            if valid_n == 0:
+                break
+
+            for i in kept_idx:
+                if i not in old_lps:
+                    continue
+                if args.algo == "gigpo" and step_adv_table is not None:
+                    ids_i, mask_i, adv_tok_i = _expand_gigpo_step_adv_to_tokens(
+                        trajs[i], step_adv_table[i], tokenizer, args.max_length
+                    )
+                    shift_adv = torch.tensor([adv_tok_i[1:]], dtype=torch.float32, device=device)
+                else:
+                    ids_i, mask_i = encoded_seqs[i]
+                    shift_adv = torch.tensor([float(adv_all[i].item())], dtype=torch.float32, device=device)
+
+                shift_mask = torch.tensor([mask_i[1:]], dtype=torch.float32, device=device)
+                new_lp = _sequence_token_logprobs(model, ids_i, device, grad_enabled=True)
+                old_lp = old_lps[i]
+
+                if args.algo == "gspo":
+                    loss_i, m_i = compute_gspo_policy_loss(
+                        new_lp, old_lp, shift_adv, shift_mask, clip_low=3e-4, clip_high=4e-4
+                    )
+                elif args.algo == "dr_grpo":
+                    loss_i, m_i = compute_token_policy_loss(
+                        new_lp, old_lp, shift_adv, shift_mask, clip_low=0.2, clip_high=0.2, loss_agg="dr_grpo_const"
+                    )
+                elif args.algo == "dapo":
+                    loss_i, m_i = compute_token_policy_loss(
+                        new_lp, old_lp, shift_adv, shift_mask, clip_low=0.2, clip_high=0.28, loss_agg="token_mean"
+                    )
+                else:
+                    loss_i, m_i = compute_token_policy_loss(
+                        new_lp, old_lp, shift_adv, shift_mask, clip_low=0.2, clip_high=0.2, loss_agg="seq_mean"
+                    )
+
+                (loss_i / float(valid_n)).backward()
+                loss_metrics_list.append(m_i)
+
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0).item())
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+        avg_loss = sum(m["loss"] for m in loss_metrics_list) / max(1, len(loss_metrics_list))
+        avg_clip = sum(m["clip_frac"] for m in loss_metrics_list) / max(1, len(loss_metrics_list))
+        avg_nll = sum(m["nll_entropy_proxy"] for m in loss_metrics_list) / max(1, len(loss_metrics_list))
+
+        rec = {
+            "step": step,
+            "algo": args.algo,
+            "skipped_zero_grad": False,
+            "loss": round(avg_loss, 5),
+            "clip_frac": round(avg_clip, 4),
+            "nll_entropy_proxy": round(avg_nll, 4),
+            "grad_norm": round(grad_norm, 4),
+            "diag": diag.model_dump(),
+            "dyn_stats": dyn_stats,
+            "elapsed_sec": round(time.perf_counter() - t0, 1),
+        }
+        with log_path.open("a", encoding="utf-8") as lf:
+            lf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(
+            f"[RL:{args.algo}] step={step}/{args.steps} | reward={diag.reward_mean:.3f} "
+            f"outcome={diag.outcome_mean:.3f} | zero_std={diag.zero_std_group_ratio:.2f} | "
+            f"loss={avg_loss:.4f} | tmpl_sim={diag.template_similarity:.2f} | status={diag.status}",
+            flush=True,
+        )
+
+    final_dir = out_dir / "final"
+    model.save_pretrained(final_dir)
+    tokenizer.save_pretrained(final_dir)
+    print(f"[RL:{args.algo}] 训练完成 -> {final_dir} (耗时 {time.perf_counter() - t0:.1f}s)", flush=True)
+
+    del model, optimizer
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    main()
