@@ -1,0 +1,52 @@
+### Phase 2 消融 2A：关闭 Observation Loss Masking（对照 Search-R1 检索/工具观测掩码价值）
+### 与 llamafactory_sft_main.yaml 唯一受控变量差异：`train_on_prompt: true`（观测 Token 参与 Loss 计算）
+
+### model
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+trust_remote_code: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: 32
+lora_alpha: 64
+lora_dropout: 0.05
+lora_target: all
+
+### dataset
+dataset_dir: configs/train
+dataset: agent_sft_curated
+template: qwen3_nothink
+cutoff_len: 4096
+overwrite_cache: true
+preprocessing_num_workers: 4
+# 消融变量：打开 train_on_prompt，让 <tool_response> 环境观测也反传梯度，验证自编工具返回幻觉上升
+mask_history: false
+train_on_prompt: true
+
+### output
+output_dir: outputs/checkpoints/qwen3_4b_sft_nomask
+logging_steps: 5
+save_strategy: epoch
+save_only_model: true
+plot_loss: true
+overwrite_output_dir: true
+report_to: wandb
+run_name: qwen3-4b-sft-ablation-nomask
+
+### train（与主线严格保持相同超参与种子）
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+learning_rate: 1.0e-4
+num_train_epochs: 2.0
+lr_scheduler_type: cosine
+warmup_ratio: 0.05
+bf16: true
+gradient_checkpointing: true
+ddp_timeout: 180000000
+
+### eval
+val_size: 0.05
+per_device_eval_batch_size: 1
+eval_strategy: epoch

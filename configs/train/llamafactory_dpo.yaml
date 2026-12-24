@@ -1,0 +1,53 @@
+### Phase 2 消融 2C：离线偏好对齐对照（DPO / SimPO，接在合并后的 SFT 主线权重之后）
+### 注意：运行前先将 SFT 主线 LoRA 合并导出到 `outputs/checkpoints/qwen3_4b_sft_main_merged`，
+### 并确保 dpo_pairs.jsonl 中 chosen/rejected 已规范化角色且通过抽检。
+
+### model
+model_name_or_path: outputs/checkpoints/qwen3_4b_sft_main_merged
+trust_remote_code: true
+
+### method
+stage: dpo
+do_train: true
+finetuning_type: lora
+lora_rank: 32
+lora_alpha: 64
+lora_dropout: 0.05
+lora_target: all
+pref_beta: 0.1
+# 可切换 sigmoid (标准 DPO) 或 simpo (无 Reference 省显存偏好优化)
+pref_loss: sigmoid
+
+### dataset
+dataset_dir: configs/train
+dataset: agent_dpo_pairs
+template: qwen3_nothink
+cutoff_len: 4096
+overwrite_cache: true
+preprocessing_num_workers: 4
+
+### output
+output_dir: outputs/checkpoints/qwen3_4b_dpo
+logging_steps: 5
+save_strategy: epoch
+save_only_model: true
+plot_loss: true
+overwrite_output_dir: true
+report_to: wandb
+run_name: qwen3-4b-dpo-ablation
+
+### train
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+learning_rate: 1.0e-5
+num_train_epochs: 1.5
+lr_scheduler_type: cosine
+warmup_ratio: 0.1
+bf16: true
+gradient_checkpointing: true
+ddp_timeout: 180000000
+
+### eval
+val_size: 0.05
+per_device_eval_batch_size: 1
+eval_strategy: epoch

@@ -1,0 +1,18 @@
+# 环境 A（Deep Research）与环境 B（SQLite 业务沙箱）默认配置
+research:
+  corpus_path: "data/sample/mini_wiki_corpus.jsonl"
+  default_top_k: 3
+  max_top_k: 8
+  max_passage_chars: 1800
+  server:
+    host: "127.0.0.1"
+    port: 8765
+
+tool_sandbox:
+  domain: "ecommerce_ops"
+  max_coupon_amount: 100.0
+  enable_readonly_sql: true
+  # 预留 BFCL v3 Multi-Turn 第三方评测对接配置（Phase 1 接入）
+  bfcl_eval:
+    enabled: false
+    dataset_dir: "data/benchmarks/bfcl_v3"

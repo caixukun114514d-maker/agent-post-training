@@ -1,0 +1,36 @@
+# 统一多轮交互协议配置（对齐 Qwen3 / Qwen2.5 + LLaMA-Factory + verl）
+protocol:
+  base_models:
+    dev: "Qwen/Qwen3-4B-Instruct-2507"
+    main: "Qwen/Qwen3-8B"
+    legacy_dev: "Qwen/Qwen2.5-3B-Instruct"
+    legacy_main: "Qwen/Qwen2.5-7B-Instruct"
+  chat_templates:
+    llamafactory: "qwen3_nothink"
+    msswift: "qwen3_nothinking"
+  tags:
+    think_open: "<think>"
+    think_close: "</think>"
+    tool_call_open: "<tool_call>"
+    tool_call_close: "</tool_call>"
+    tool_response_open: "<tool_response>"
+    tool_response_close: "</tool_response>"
+    answer_open: "<answer>"
+    answer_close: "</answer>"
+  rollout:
+    max_turns: 8
+    max_tool_calls_per_turn: 3
+    max_observation_chars: 2500
+    allow_parallel_tool_calls: true
+  reward:
+    outcome_weight: 1.0
+    format_bonus: 0.15
+    # 格式奖励门控模式：
+    # - always：仅要求正常 <answer> 收尾（原版，可用于复现 Format Reward Hacking 消融）
+    # - require_positive_outcome：要求 outcome > 0 才发放格式奖励（推荐默认，防止瞎猜白嫖格式分）
+    # - require_success：要求任务完全通关才发放格式奖励（最严格）
+    format_bonus_mode: "require_positive_outcome"
+    duplicate_call_penalty: 0.08
+    invalid_call_penalty: 0.05
+    max_turn_exceeded_penalty: 0.10
+    max_penalty_cap: 0.35

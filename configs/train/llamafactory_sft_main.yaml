@@ -1,0 +1,57 @@
+### Phase 2 主线冷启动 SFT：Qwen/Qwen3-4B-Instruct-2507 (LoRA + Observation Loss Masking)
+### 用法（在项目根目录执行）：
+###   llamafactory-cli train configs/train/llamafactory_sft_main.yaml
+
+### model
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+trust_remote_code: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: 32
+lora_alpha: 64
+lora_dropout: 0.05
+lora_target: all
+
+### dataset（前置条件：collect_trajectories.py 使用 --sft-tool-role user 且通过 verify_sft_mask.py）
+dataset_dir: configs/train
+dataset: agent_sft_curated
+# Qwen3-4B-Instruct-2507 为 non-thinking 版本，LLaMA-Factory 必须使用 qwen3_nothink
+# 这样轨迹中显式写好的 <think>...</think> + <tool_call> 会原样作为 assistant 正文参与监督
+template: qwen3_nothink
+cutoff_len: 4096
+overwrite_cache: true
+preprocessing_num_workers: 4
+# 关键红线：
+# - mask_history: false -> 确保每一轮 assistant 的 <tool_call> 与末轮 <answer> 全部参与 Loss
+# - train_on_prompt: false -> 确保 system / user / <tool_response> 观测全部为 -100（零泄漏）
+mask_history: false
+train_on_prompt: false
+
+### output
+output_dir: outputs/checkpoints/qwen3_4b_sft_main
+logging_steps: 5
+save_strategy: epoch
+save_only_model: true
+plot_loss: true
+overwrite_output_dir: true
+report_to: wandb
+run_name: qwen3-4b-sft-main
+
+### train（保守 2 Epoch 防熵坍塌，保留 Epoch 1 & Epoch 2 供本地 T=1.0 G=8 混合组选点）
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+learning_rate: 1.0e-4
+num_train_epochs: 2.0
+lr_scheduler_type: cosine
+warmup_ratio: 0.05
+bf16: true
+gradient_checkpointing: true
+ddp_timeout: 180000000
+
+### eval
+val_size: 0.05
+per_device_eval_batch_size: 1
+eval_strategy: epoch
