@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import sys
 import threading
 import time
 from typing import Any
@@ -10,14 +11,158 @@ from pydantic import BaseModel, Field
 from .openai_compat import BackendStats
 
 
+def _is_native_bf16_supported(torch_module: Any) -> bool:
+    """检查当前 CUDA 设备是否具备原生硬件 bf16 支持（排除 Colab T4 SM 7.5 等软件仿真回退）。"""
+    if not torch_module.cuda.is_available():
+        return False
+    try:
+        return bool(torch_module.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        if not torch_module.cuda.is_bf16_supported():
+            return False
+        try:
+            idx = (
+                torch_module.cuda.current_device()
+                if hasattr(torch_module.cuda, "current_device")
+                else 0
+            )
+            props = torch_module.cuda.get_device_properties(idx)
+            major = getattr(props, "major", None)
+            if major is not None:
+                return int(major) >= 8
+        except Exception:
+            pass
+        return True
+
+
+def _resolve_torch_dtype(
+    requested: str,
+    *,
+    device: str,
+    torch_module: Any,
+) -> Any:
+    """
+    安全解析加载与计算精度：
+    - CUDA SM >= 8.0（L4 / A100 / H100 / RTX 5070）：auto/bfloat16 -> bfloat16
+    - CUDA SM < 8.0（Colab T4 Turing 7.5）：auto/bfloat16 -> 自动回退 float16（避免软仿真 3-5x 降速）
+    - CPU 推理：auto/float16 -> float32
+    """
+    dtype_map = {
+        "bfloat16": torch_module.bfloat16,
+        "bf16": torch_module.bfloat16,
+        "float16": torch_module.float16,
+        "fp16": torch_module.float16,
+        "float32": torch_module.float32,
+        "fp32": torch_module.float32,
+    }
+    req = (requested or "auto").strip().lower()
+    use_cuda = device.startswith("cuda") and bool(torch_module.cuda.is_available())
+    native_bf16 = _is_native_bf16_supported(torch_module) if use_cuda else False
+
+    if req == "auto":
+        if not use_cuda:
+            return torch_module.float32
+        return torch_module.bfloat16 if native_bf16 else torch_module.float16
+
+    resolved = dtype_map.get(req, torch_module.bfloat16)
+    if not use_cuda:
+        return torch_module.float32 if resolved == torch_module.float16 else resolved
+    if resolved == torch_module.bfloat16 and not native_bf16:
+        return torch_module.float16
+    return resolved
+
+
+def _resolve_attn_implementation(
+    requested: str | None,
+    *,
+    use_cuda: bool,
+    torch_module: Any,
+) -> str | None:
+    """在 CUDA 且 PyTorch 支持 SDPA 时默认启用 sdpa；CPU 或显式置空时回退默认实现。"""
+    if requested is None:
+        return None
+    req = requested.strip().lower()
+    if not req or req == "none":
+        return None
+    if req == "auto":
+        nn_functional = getattr(getattr(torch_module, "nn", None), "functional", None)
+        if use_cuda and hasattr(nn_functional, "scaled_dot_product_attention"):
+            return "sdpa"
+        return None
+    return req
+
+
+def _untie_lm_head_if_needed(base_model: Any, torch_module: Any) -> bool:
+    """
+    安全解绑 lm_head 与 embed_tokens 共享权重并同步关闭 config.tie_word_embeddings：
+    1) 避免 bf16/fp16 下 merge_and_unload() 原地写入 lm_head 污染 embed_tokens；
+    2) 避免 4-bit 或全量权重模式下加载含 lm_head.base_layer.weight 的适配器时污染 embed_tokens；
+    3) 消除 PEFT `_check_merge_allowed()` 的 tie_word_embeddings 警告与版本差异隐患。
+    """
+    lm_head = base_model.get_output_embeddings() if hasattr(base_model, "get_output_embeddings") else None
+    embed_tokens = base_model.get_input_embeddings() if hasattr(base_model, "get_input_embeddings") else None
+    cfg = getattr(base_model, "config", None)
+    cfg_tied = bool(getattr(cfg, "tie_word_embeddings", False))
+
+    untied = False
+    if lm_head is not None and hasattr(lm_head, "weight") and lm_head.weight is not None:
+        shares_storage = (
+            embed_tokens is not None
+            and hasattr(embed_tokens, "weight")
+            and embed_tokens.weight is not None
+            and lm_head.weight.data_ptr() == embed_tokens.weight.data_ptr()
+        )
+        if shares_storage or cfg_tied:
+            lm_head.weight = torch_module.nn.Parameter(
+                lm_head.weight.detach().clone(),
+                requires_grad=False,
+            )
+            untied = True
+
+    if cfg is not None and cfg_tied:
+        cfg.tie_word_embeddings = False
+        untied = True
+    return untied
+
+
+def _maybe_clear_cuda_cache(
+    torch_module: Any,
+    target_device: Any,
+    *,
+    platform: str | None = None,
+) -> bool:
+    """
+    按平台与显存容量自适应清理 PyTorch CUDA 缓存碎片：
+    - Windows WDDM 或 <18GB 小显存卡（RTX 5070 12GB / T4 15-16GB）：>78% 触发防换页
+    - Linux 大显存卡（Colab L4 24GB / A100 40-80GB / H100）：>90% 才触发，避免每轮无谓同步
+    """
+    if getattr(target_device, "type", None) != "cuda" or not torch_module.cuda.is_available():
+        return False
+    dev_idx = getattr(target_device, "index", None)
+    if dev_idx is None:
+        dev_idx = (
+            torch_module.cuda.current_device()
+            if hasattr(torch_module.cuda, "current_device")
+            else 0
+        )
+    total_mem = int(torch_module.cuda.get_device_properties(dev_idx).total_memory)
+    plat = platform or sys.platform
+    threshold = 0.78 if (plat == "win32" or total_mem < 18 * (1024**3)) else 0.90
+    if int(torch_module.cuda.memory_reserved()) > int(total_mem * threshold):
+        torch_module.cuda.empty_cache()
+        return True
+    return False
+
+
 class LocalTransformersConfig(BaseModel):
-    """基于本地 PyTorch / Transformers 的推理后端配置（面向 RTX 5070 12GB 等单卡实测）。"""
+    """基于本地 PyTorch / Transformers 的推理后端配置（兼容 RTX 5070 与 Colab Linux T4/L4/A100/H100）。"""
 
     model: str = "Qwen/Qwen3-4B-Instruct-2507"
     adapter_path: str | None = None
     device: str = "cuda"
-    torch_dtype: str = "bfloat16"
+    torch_dtype: str = "auto"
     load_in_4bit: bool = False
+    attn_implementation: str | None = "auto"
     temperature: float = 0.0
     top_p: float = 0.95
     max_tokens: int = 1024
@@ -30,10 +175,10 @@ class LocalTransformersConfig(BaseModel):
 
 class LocalTransformersBackend:
     """
-    本机 GPU/CPU 本地推理后端，实现 ModelBackend 协议：
-    - 支持 bfloat16 原生加载（如 Qwen3-4B-Instruct-2507 在 12GB 显存直跑）或 bitsandbytes 4-bit NF4 量化
-    - 支持挂载 PEFT LoRA Adapter（评测 SFT/DPO 权重时免合并即测）
-    - 自动处理 Thinking 模板预填 `<think>\\n` 前缀还原与 stop 停词精准截断
+    本机 / Colab Linux GPU/CPU 推理后端，实现 ModelBackend 协议：
+    - 自动识别原生 bf16（L4/A100/H100/RTX 5070）与 fp16（Colab T4 Turing），以及 bitsandbytes 4-bit NF4 量化
+    - CUDA 下优先启用 SDPA 注意力（不支持时优雅回退默认实现）并使用 torch.inference_mode()
+    - 支持挂载 PEFT LoRA Adapter，在非量化与 4-bit 模式下均安全解绑 tie_word_embeddings，并在非量化模式下 merge_and_unload
     - 与 OpenAICompatibleBackend 共享相同 BackendStats 统计口径
     """
 
@@ -46,25 +191,17 @@ class LocalTransformersBackend:
         import transformers
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        dtype_map = {
-            "bfloat16": torch.bfloat16,
-            "float16": torch.float16,
-            "float32": torch.float32,
-        }
-        if config.torch_dtype.lower() == "auto":
-            torch_dtype = (
-                torch.bfloat16
-                if (torch.cuda.is_available() and torch.cuda.is_bf16_supported())
-                else torch.float16
-            )
-        else:
-            torch_dtype = dtype_map.get(config.torch_dtype.lower(), torch.bfloat16)
-            if (
-                torch_dtype == torch.bfloat16
-                and torch.cuda.is_available()
-                and not torch.cuda.is_bf16_supported()
-            ):
-                torch_dtype = torch.float16
+        use_cuda = config.device.startswith("cuda") and bool(torch.cuda.is_available())
+        torch_dtype = _resolve_torch_dtype(
+            config.torch_dtype,
+            device=config.device,
+            torch_module=torch,
+        )
+        attn_impl = _resolve_attn_implementation(
+            config.attn_implementation,
+            use_cuda=use_cuda,
+            torch_module=torch,
+        )
 
         self.tokenizer = AutoTokenizer.from_pretrained(
             config.model,
@@ -80,6 +217,9 @@ class LocalTransformersBackend:
         }
         if tf_major >= 5:
             model_kwargs["use_kernels"] = False
+        if attn_impl is not None:
+            model_kwargs["attn_implementation"] = attn_impl
+
         if config.load_in_4bit:
             from transformers import BitsAndBytesConfig
 
@@ -92,30 +232,44 @@ class LocalTransformersBackend:
             model_kwargs["device_map"] = "auto"
         else:
             model_kwargs["dtype" if tf_major >= 5 else "torch_dtype"] = torch_dtype
-            if config.device == "cuda" and torch.cuda.is_available():
-                model_kwargs["device_map"] = "cuda"
-            else:
-                model_kwargs["device_map"] = "cpu"
+            model_kwargs["device_map"] = config.device if use_cuda else "cpu"
 
-        base_model = AutoModelForCausalLM.from_pretrained(config.model, **model_kwargs)
+        try:
+            base_model = AutoModelForCausalLM.from_pretrained(config.model, **model_kwargs)
+        except (ValueError, TypeError, ImportError, NotImplementedError) as exc:
+            if "attn_implementation" not in model_kwargs:
+                raise
+            fallback_kwargs = dict(model_kwargs)
+            bad_attn = fallback_kwargs.pop("attn_implementation", None)
+            print(
+                f"[LocalTransformersBackend] attn_implementation={bad_attn!r} 不可用 ({exc})，已自动回退默认注意力实现。",
+                flush=True,
+            )
+            attn_impl = None
+            base_model = AutoModelForCausalLM.from_pretrained(config.model, **fallback_kwargs)
+
+        adapter_merged = False
         if config.adapter_path:
             from peft import PeftModel
 
-            # 当非量化 bf16 加载含 lm_head 的 LoRA 时，先解绑 lm_head 与 embed_tokens 再 merge_and_unload：
-            # 1) 避免原地修改 lm_head 污染 embed_tokens（与 4-bit 训练时 lm_head 独立 fp32 严格一致）；
-            # 2) merge_and_unload 消除未融合 LoRA 推理延迟，评测速度恢复 2.5–3x 并降低显存占用。
-            if not config.load_in_4bit:
-                lm_head = base_model.get_output_embeddings()
-                if lm_head is not None and hasattr(lm_head, "weight"):
-                    lm_head.weight = torch.nn.Parameter(
-                        lm_head.weight.detach().clone(), requires_grad=False
-                    )
+            # 无论 bf16/fp16 还是 4-bit，挂载含 lm_head 的 LoRA 前先安全解绑 lm_head 与 embed_tokens
+            _untie_lm_head_if_needed(base_model, torch)
             peft_model = PeftModel.from_pretrained(base_model, config.adapter_path)
-            base_model = peft_model.merge_and_unload() if not config.load_in_4bit else peft_model
+            if not config.load_in_4bit:
+                base_model = peft_model.merge_and_unload()
+                adapter_merged = True
+            else:
+                base_model = peft_model
 
+        if getattr(base_model, "config", None) is not None:
+            base_model.config.use_cache = True
         base_model.eval()
+
         self.model = base_model
         self._torch = torch
+        self.resolved_dtype = torch_dtype
+        self.resolved_attn_implementation = attn_impl
+        self.adapter_merged = adapter_merged
         self._stop_token_ids = self._build_stop_token_ids()
 
     def _build_stop_token_ids(self) -> list[int]:
@@ -202,11 +356,7 @@ class LocalTransformersBackend:
 
             new_ids = out_ids[0, prompt_len:].tolist()
             del out_ids, inputs
-            if torch.cuda.is_available():
-                # 防止 12GB 显存下 PyTorch 缓存碎片越过 Windows WDDM 临界线触发系统内存换页（降速 3–5x）
-                total_mem = torch.cuda.get_device_properties(0).total_memory
-                if torch.cuda.memory_reserved() > int(total_mem * 0.78):
-                    torch.cuda.empty_cache()
+            _maybe_clear_cuda_cache(torch, target_device)
             latency = time.perf_counter() - t0
             comp_len = len(new_ids)
 
@@ -243,7 +393,7 @@ class LocalTransformersBackend:
             del self.model
             self.model = None
         gc.collect()
-        if self._torch.cuda.is_available():
+        if hasattr(self, "_torch") and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()
 
     def __enter__(self) -> LocalTransformersBackend:
