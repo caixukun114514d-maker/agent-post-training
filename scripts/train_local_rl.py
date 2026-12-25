@@ -23,6 +23,12 @@ import torch.nn.functional as F
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
+from agent_posttrain.envs.research import (
+    BM25Retriever,
+    DenseVectorRetriever,
+    HybridRRFRetriever,
+    load_jsonl_corpus,
+)
 from agent_posttrain.eval import load_tasks_from_jsonl
 from agent_posttrain.harness.masking import messages_to_qwen_token_loss_mask, trajectory_to_messages
 from agent_posttrain.harness.memory_efficient_loss import chunked_masked_token_logprobs
@@ -134,7 +140,10 @@ def main() -> None:
     parser.add_argument("--algo", choices=["grpo", "dr_grpo", "dapo", "gspo", "gigpo"], default="dapo")
     parser.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
     parser.add_argument("--sft-adapter", default=None, help="冷启动 SFT Adapter 路径（留空则为 Pure RL 对照）")
-    parser.add_argument("--tasks", required=True, help="RL 训练集 JSONL（推荐 rl_golden_pool.jsonl）")
+    parser.add_argument("--tasks", required=True, help="RL 训练集 JSONL（支持单域或双域混合池）")
+    parser.add_argument("--corpus", default=None, help="当任务池含 research 任务时的离线语料路径")
+    parser.add_argument("--dense-index", default=None, help="可选 FAISS Dense 索引目录（CPU 检索保 GPU 显存）")
+    parser.add_argument("--transient-error-prob", type=float, default=0.0, help="ToolSandbox 随机瞬态故障概率（模拟 RAGEN 随机环境并制造高价值自恢复梯度）")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--load-in-4bit", action="store_true")
     parser.add_argument("--steps", type=int, default=12, help="在线 RL 更新总步数")
@@ -161,7 +170,30 @@ def main() -> None:
 
     reward_cfg = RewardConfig.from_yaml(root / "configs" / "protocol.yaml")
     reward_cfg.format_bonus_mode = args.format_bonus_mode
-    adapter_env = MultiTurnRolloutAdapter(max_turns=args.max_turns, reward_config=reward_cfg)
+
+    env_kwargs_by_name: dict[str, dict[str, Any]] = {}
+    if args.transient_error_prob > 0.0:
+        env_kwargs_by_name["tool_sandbox"] = {
+            "transient_error_prob": float(args.transient_error_prob),
+            "seed": args.seed,
+        }
+    has_research = any(t.env_name == "research" for t in tasks)
+    if has_research:
+        corpus_p = Path(args.corpus) if args.corpus else (root / "data" / "research" / "corpus.jsonl")
+        docs = load_jsonl_corpus(corpus_p)
+        bm25 = BM25Retriever(docs)
+        if args.dense_index and (Path(args.dense_index) / "dense.faiss").exists():
+            dense = DenseVectorRetriever.load(args.dense_index, docs, device="cpu")
+            retriever: Any = HybridRRFRetriever(bm25, dense_search_fn=dense.search)
+        else:
+            retriever = bm25
+        env_kwargs_by_name["research"] = {"retriever": retriever}
+
+    adapter_env = MultiTurnRolloutAdapter(
+        env_kwargs_by_name=env_kwargs_by_name,
+        max_turns=args.max_turns,
+        reward_config=reward_cfg,
+    )
     monitor = MultiTurnCollapseMonitor()
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
