@@ -66,6 +66,39 @@ def test_chunked_masked_ce_matches_full_cross_entropy_exactly() -> None:
             assert torch.allclose(p1.grad, p2.grad, atol=1e-6), f"Grad mismatch in {n1}"
 
 
+def test_chunked_masked_ce_with_token_weights_and_trainable_lm_head() -> None:
+    torch.manual_seed(7)
+    m_ref = _ToyCausalLM()
+    m_opt = _ToyCausalLM()
+    # 同时开启 lm_head 可训练，验证分块反传对 lm_head 与 backbone 梯度同时严格等价
+    for m in (m_ref, m_opt):
+        for p in m.lm_head.parameters():
+            p.requires_grad = True
+    m_opt.load_state_dict(m_ref.state_dict())
+
+    input_ids = torch.randint(0, 64, (1, 29))
+    input_ids[0, 5] = 11
+    input_ids[0, 17] = 12
+    labels = input_ids.clone()
+    labels[:, :3] = -100
+    w_map = {11: 10.0, 12: 10.0}
+
+    logits = m_ref(input_ids).logits[:, :-1, :].contiguous()
+    s_labels = labels[:, 1:].contiguous()
+    per_tok = F.cross_entropy(logits.view(-1, 64), s_labels.view(-1), ignore_index=-100, reduction="none")
+    w = torch.where(s_labels.view(-1) == -100, torch.zeros_like(per_tok), torch.ones_like(per_tok))
+    w = torch.where((s_labels.view(-1) == 11) | (s_labels.view(-1) == 12), torch.full_like(w, 10.0), w)
+    ref_loss = (per_tok * w).sum() / w.sum()
+    (ref_loss * 0.5).backward()
+
+    opt_loss = chunked_masked_ce_backward(
+        m_opt, input_ids, labels, loss_scale=0.5, chunk_size=4, token_weight_map=w_map
+    )
+    assert abs(opt_loss - float(ref_loss.item())) < 1e-5
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_opt.named_parameters()):
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5), f"Weighted grad mismatch in {n1}"
+
+
 def test_chunked_masked_token_logprobs_matches_full_log_softmax_and_gradients() -> None:
     torch.manual_seed(123)
     m_ref = _ToyCausalLM()

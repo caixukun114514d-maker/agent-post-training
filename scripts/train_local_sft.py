@@ -106,6 +106,18 @@ def main() -> None:
     parser.add_argument("--lora-r", type=int, default=32)
     parser.add_argument("--lora-alpha", type=int, default=64)
     parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument(
+        "--include-lm-head",
+        choices=["true", "false"],
+        default="true",
+        help="将 lm_head 纳入 LoRA 目标模块，打破 Non-Thinking 基座中 <think> 与 <tool_call> 高共线性(cos=0.912)与 logit 强抑制",
+    )
+    parser.add_argument(
+        "--think-tag-weight",
+        type=float,
+        default=10.0,
+        help="对 <think> / </think> 协议标签施加的局部交叉熵权重（默认 10.0，1.0 表示关闭加权）",
+    )
     parser.add_argument("--max-steps", type=int, default=0, help=">0 时提前截断最大优化步数（冒烟调试用）")
     parser.add_argument("--limit", type=int, default=None, help="仅读取前 N 条样本")
     parser.add_argument("--seed", type=int, default=2026)
@@ -159,16 +171,29 @@ def main() -> None:
     else:
         model.gradient_checkpointing_enable()
 
+    target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    if args.include_lm_head == "true":
+        target_modules.append("lm_head")
+
     lora_cfg = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        target_modules=target_modules,
         bias="none",
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
+
+    token_weight_map: dict[int, float] | None = None
+    if args.think_tag_weight > 1.0:
+        token_weight_map = {}
+        for tag in ("<think>", "</think>"):
+            ids = tokenizer.encode(tag, add_special_tokens=False)
+            if len(ids) == 1:
+                token_weight_map[int(ids[0])] = float(args.think_tag_weight)
+        print(f"[SFT] 控制标签局部加权已开启: {token_weight_map}", flush=True)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
@@ -214,6 +239,7 @@ def main() -> None:
                 labels,
                 loss_scale=1.0 / float(denom),
                 chunk_size=256,
+                token_weight_map=token_weight_map,
             )
 
             accum_loss += loss_val

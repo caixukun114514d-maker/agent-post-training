@@ -32,13 +32,15 @@ def chunked_masked_ce_backward(
     *,
     loss_scale: float = 1.0,
     chunk_size: int = 256,
+    token_weight_map: dict[int, float] | None = None,
 ) -> float:
     """
     分块 `lm_head` 交叉熵前向 + 精确反传（用于 SFT，兼容 Observation Masking 与全序列 NoMask 消融）：
     1. Backbone 带梯度前向得到 `shift_h`（仅 ~29 MB）
     2. 对 `shift_labels != -100` 的有效 token 切片为独立叶节点 `h_act_leaf`，分 chunk 投影 `lm_head` 算 CE 并反传到 `h_act_leaf.grad`
-       （每 chunk 峰值显存 <= 155 MB，chunk 结束即释放）
-    3. 一次性将 `h_act_leaf.grad` 散回 `shift_h.backward(grad_shift_h)`，梯度与全词表交叉熵数学等价。
+       （每 chunk 峰值显存 <= 155 MB，chunk 结束即释放；同时支持 `lm_head` LoRA 梯度累积）
+    3. 支持可选 `token_weight_map`（如对 Non-Thinking 基座中被强抑制的 `<think>`/`</think>` 协议控制标签适度加权，防止被 99% 常规文本梯度淹没）
+    4. 一次性将 `h_act_leaf.grad` 散回 `shift_h.backward(grad_shift_h)`，梯度与全词表加权交叉熵数学等价。
     返回未缩放的平均交叉熵标量值（float）。
     """
     backbone, lm_head = _unwrap_backbone_and_lm_head(model)
@@ -57,13 +59,27 @@ def chunked_masked_ce_backward(
     y_act = shift_labels[active]  # [N_act]
     lm_dtype = lm_head.weight.dtype
 
+    if token_weight_map:
+        w_act = torch.ones(n_active, dtype=torch.float32, device=y_act.device)
+        for tid, w_val in token_weight_map.items():
+            if w_val != 1.0:
+                w_act = torch.where(y_act == int(tid), torch.full_like(w_act, float(w_val)), w_act)
+        weight_denom = float(w_act.sum().item())
+    else:
+        w_act = None
+        weight_denom = float(n_active)
+
     total_loss_val = 0.0
     for start in range(0, n_active, chunk_size):
         end = min(start + chunk_size, n_active)
         h_chunk = h_act_detached[start:end]
         y_chunk = y_act[start:end]
         logits_chunk = lm_head(h_chunk.to(lm_dtype)).float()
-        loss_chunk = F.cross_entropy(logits_chunk, y_chunk, reduction="sum") / float(n_active)
+        if w_act is not None:
+            per_tok = F.cross_entropy(logits_chunk, y_chunk, reduction="none")
+            loss_chunk = (per_tok * w_act[start:end]).sum() / weight_denom
+        else:
+            loss_chunk = F.cross_entropy(logits_chunk, y_chunk, reduction="sum") / weight_denom
         total_loss_val += float(loss_chunk.detach().item())
         (loss_chunk * float(loss_scale)).backward()
         del logits_chunk, loss_chunk
