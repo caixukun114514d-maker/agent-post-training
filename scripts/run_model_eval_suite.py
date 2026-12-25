@@ -263,6 +263,26 @@ class _StageProgressBackend:
             )
         return out
 
+    def generate_batch(self, messages_list: list[list[dict[str, str]]]) -> list[str]:
+        batch_fn = getattr(self._backend, "generate_batch", None)
+        if callable(batch_fn):
+            outputs = batch_fn(messages_list)
+        else:
+            outputs = [self._backend.generate(m) for m in messages_list]
+
+        if (time.perf_counter() - self._last_log_t) >= self._heartbeat_sec:
+            now = time.perf_counter()
+            self._last_log_t = now
+            elapsed = now - self._stage_t0
+            d_calls, d_comp, d_lat = self._delta_stats()
+            tps = (d_comp / d_lat) if d_lat > 0 else 0.0
+            print(
+                f"  [{self._stage_label}] 批量推理心跳 (active_bs={len(messages_list)}) | "
+                f"{d_calls} calls, {d_comp} tok ({tps:.1f} tok/s) | 阶段耗时 {elapsed:.1f}s",
+                flush=True,
+            )
+        return outputs
+
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="单次加载本地模型运行全套 7 项统一基准评测")
@@ -285,6 +305,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enable-thinking", choices=["auto", "true", "false"], default="auto")
     parser.add_argument("--max-tokens", type=int, default=768)
     parser.add_argument("--max-turns", type=int, default=8)
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="批量并行评测大小（默认 1；推荐 Colab L4=12、A100/H100=24、T4=4；支持自动 OOM 折半回退）",
+    )
     parser.add_argument("--ts-id-limit", type=int, default=60)
     parser.add_argument("--ts-ood-limit", type=int, default=45)
     parser.add_argument("--res-id-limit", type=int, default=30)
@@ -322,6 +348,8 @@ def main() -> None:
     root = Path(__file__).resolve().parents[1]
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.batch_size < 1:
+        parser.error("--batch-size 必须 >= 1")
 
     out_root = Path(args.output_dir) if args.output_dir else (root / "outputs" / "eval" / args.tag)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -371,7 +399,8 @@ def main() -> None:
     thinking_flag = None if args.enable_thinking == "auto" else (args.enable_thinking == "true")
     print(
         f"[Suite:{args.tag}] 加载模型: {args.model} "
-        f"(adapter={args.adapter_path}, 4bit={args.load_in_4bit}, dtype={args.torch_dtype}, attn={args.attn_implementation})",
+        f"(adapter={args.adapter_path}, 4bit={args.load_in_4bit}, dtype={args.torch_dtype}, "
+        f"attn={args.attn_implementation}, batch_size={args.batch_size})",
         flush=True,
     )
     t_load0 = time.perf_counter()
@@ -405,6 +434,7 @@ def main() -> None:
             "attn_implementation": backend.resolved_attn_implementation or "default",
             "load_in_4bit": bool(args.load_in_4bit),
             "adapter_merged": bool(backend.adapter_merged),
+            "batch_size": int(args.batch_size),
         },
         "benchmarks": {},
     }
@@ -443,10 +473,12 @@ def main() -> None:
                 max_turns=args.max_turns,
                 reward_config=reward_cfg,
                 concurrency=1,
+                batch_size=args.batch_size,
                 resume=args.resume,
                 model_name=model_label,
                 split="dev_id",
                 backend_stats_fn=lambda: backend.snapshot_stats().model_dump(),
+                progress_label="ToolSandbox-ID",
             )
             elapsed = time.perf_counter() - t0
             stage_timings_sec["tool_sandbox_id"] = round(elapsed, 2)
@@ -492,10 +524,12 @@ def main() -> None:
                 max_turns=args.max_turns,
                 reward_config=reward_cfg,
                 concurrency=1,
+                batch_size=args.batch_size,
                 resume=args.resume,
                 model_name=model_label,
                 split="test_ood",
                 backend_stats_fn=lambda: backend.snapshot_stats().model_dump(),
+                progress_label="ToolSandbox-OOD",
             )
             elapsed = time.perf_counter() - t0
             stage_timings_sec["tool_sandbox_ood"] = round(elapsed, 2)
@@ -576,10 +610,12 @@ def main() -> None:
                     max_turns=args.max_turns,
                     reward_config=reward_cfg,
                     concurrency=1,
+                    batch_size=args.batch_size,
                     resume=args.resume,
                     model_name=model_label,
                     split="dev_id",
                     backend_stats_fn=lambda: backend.snapshot_stats().model_dump(),
+                    progress_label="Research-ID",
                 )
                 elapsed = time.perf_counter() - t0
                 stage_timings_sec["research_id"] = round(elapsed, 2)
@@ -620,10 +656,12 @@ def main() -> None:
                     max_turns=args.max_turns,
                     reward_config=reward_cfg,
                     concurrency=1,
+                    batch_size=args.batch_size,
                     resume=args.resume,
                     model_name=model_label,
                     split="test_ood",
                     backend_stats_fn=lambda: backend.snapshot_stats().model_dump(),
+                    progress_label="Research-OOD",
                 )
                 elapsed = time.perf_counter() - t0
                 stage_timings_sec["research_ood"] = round(elapsed, 2)
@@ -678,6 +716,7 @@ def main() -> None:
                         output_dir=ext_dir,
                         source=exp_src,
                         limit=run_limit,
+                        batch_size=args.batch_size,
                     )
                     stage_timings_sec[f"external_{bench}"] = round(time.perf_counter() - t_b0, 2)
 

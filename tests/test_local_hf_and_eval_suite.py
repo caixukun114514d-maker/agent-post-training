@@ -353,11 +353,14 @@ def test_eval_suite_dense_device_cli_skip_if_done_and_progress(
     args = mod.build_arg_parser().parse_args([])
     assert args.max_tokens == 768
     assert args.max_turns == 8
+    assert args.batch_size == 1
     assert args.dense_device == "auto"
     assert args.torch_dtype == "auto"
     assert args.attn_implementation == "auto"
     assert args.skip_if_done is False
     assert args.resume is False
+    parsed_bs = mod.build_arg_parser().parse_args(["--batch-size", "12"])
+    assert parsed_bs.batch_size == 12
 
     # 3. is_suite_complete & sub-benchmark skip helpers
     expected_internal = {
@@ -445,12 +448,337 @@ def test_eval_suite_dense_device_cli_skip_if_done_and_progress(
         def snapshot_stats(self) -> BackendStats:
             return self.stats.model_copy(deep=True)
 
+        def generate_batch(self, messages_list: list[list[dict[str, str]]]) -> list[str]:
+            return [self.generate(m) for m in messages_list]
+
     mini = _MiniBackend()
     proxy = mod._StageProgressBackend(mini, stage_label="Research-ID", total_tasks=2, log_every_tasks=1)
     m1 = [{"role": "user", "content": "q1"}]
     m2 = [{"role": "user", "content": "q2"}]
     assert proxy.generate(m1) == "<think>t</think>\n<answer>ok</answer>"
     assert proxy.generate(m2) == "<think>t</think>\n<answer>ok</answer>"
-    assert mini.seen == [m1, m2]
+    assert proxy.generate_batch([m1, m2]) == ["<think>t</think>\n<answer>ok</answer>"] * 2
+    assert mini.seen == [m1, m2, m1, m2]
     out_log = capsys.readouterr().out
     assert "[Research-ID] 进度 1/2" in out_log
+
+
+def test_local_hf_generate_batch_matches_single_on_synthetic_qwen3_and_oom_halving(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import transformers
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(123)
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+    )
+    tiny_model = Qwen3ForCausalLM(cfg)
+    tiny_model.eval()
+
+    class _LeftPadToyTokenizer:
+        eos_token = "<|im_end|>"
+        eos_token_id = 2
+        pad_token = "<|pad|>"
+        pad_token_id = 0
+        padding_side = "right"
+
+        def apply_chat_template(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+            return messages[-1]["content"]
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            if text == "<|im_end|>":
+                return [2]
+            if text == "<tool_response>":
+                return [63]
+            return [int(tok) for tok in text.strip().split() if tok]
+
+        def __call__(
+            self,
+            prompts: str | list[str],
+            return_tensors: str = "pt",
+            padding: bool = False,
+            add_special_tokens: bool = False,
+        ) -> dict[str, torch.Tensor]:
+            if isinstance(prompts, str):
+                ids = self.encode(prompts)
+                return {
+                    "input_ids": torch.tensor([ids], dtype=torch.long),
+                    "attention_mask": torch.ones((1, len(ids)), dtype=torch.long),
+                }
+            seqs = [self.encode(p) for p in prompts]
+            max_len = max(len(s) for s in seqs)
+            padded_ids: list[list[int]] = []
+            masks: list[list[int]] = []
+            for s in seqs:
+                pad_n = max_len - len(s)
+                if self.padding_side == "left":
+                    padded_ids.append([self.pad_token_id] * pad_n + s)
+                    masks.append([0] * pad_n + [1] * len(s))
+                else:
+                    padded_ids.append(s + [self.pad_token_id] * pad_n)
+                    masks.append([1] * len(s) + [0] * pad_n)
+            return {
+                "input_ids": torch.tensor(padded_ids, dtype=torch.long),
+                "attention_mask": torch.tensor(masks, dtype=torch.long),
+            }
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            parts: list[str] = []
+            for tid in ids:
+                if tid == 2:
+                    parts.append("<|im_end|>")
+                elif tid == 63:
+                    parts.append("<tool_response>")
+                else:
+                    parts.append(f"t{tid}")
+            return " ".join(parts)
+
+    tok = _LeftPadToyTokenizer()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: tok)
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: tiny_model)
+
+    backend = LocalTransformersBackend(
+        LocalTransformersConfig(
+            model="mock/qwen3-synthetic",
+            device="cpu",
+            torch_dtype="float32",
+            attn_implementation=None,
+            temperature=0.0,
+            max_tokens=10,
+            stop=["<tool_response>"],
+        )
+    )
+    try:
+        # Prompts with varying lengths to strictly test left-padding equivalence
+        msg_batch = [
+            [{"role": "user", "content": "5 11 19"}],
+            [{"role": "user", "content": "7 13 21 29 37 41 43"}],
+            [{"role": "user", "content": "9 15 23 31 39"}],
+            [{"role": "user", "content": "4 8 12 16 20 24 28 32 36 40 44"}],
+        ]
+        single_outputs = [backend.generate(m) for m in msg_batch]
+        single_stats = backend.snapshot_stats()
+
+        backend.reset_stats()
+        batch_outputs = backend.generate_batch(msg_batch)
+        batch_stats = backend.snapshot_stats()
+
+        assert batch_outputs == single_outputs
+        assert tok.padding_side == "right"
+        assert batch_stats.num_calls == single_stats.num_calls == 4
+        assert batch_stats.prompt_tokens == single_stats.prompt_tokens
+        assert batch_stats.completion_tokens == single_stats.completion_tokens
+        assert batch_stats.total_tokens == single_stats.total_tokens
+
+        # Edge cases: empty & single-item batch
+        assert backend.generate_batch([]) == []
+        assert backend.generate_batch([msg_batch[0]]) == [single_outputs[0]]
+
+        # Recursive CUDA OOM halving test: fail any batch with bs > 2 -> splits 4 -> 2 + 2
+        orig_generate = backend.model.generate
+        seen_batch_sizes: list[int] = []
+
+        def _oom_above_2(**kwargs: Any) -> torch.Tensor:
+            bs = int(kwargs["input_ids"].shape[0])
+            seen_batch_sizes.append(bs)
+            if bs > 2:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+            return orig_generate(**kwargs)
+
+        monkeypatch.setattr(backend.model, "generate", _oom_above_2)
+        backend.reset_stats()
+        oom_outputs = backend.generate_batch(msg_batch)
+        oom_stats = backend.snapshot_stats()
+
+        assert oom_outputs == single_outputs
+        assert seen_batch_sizes == [4, 2, 2]
+        assert oom_stats.num_calls == 4
+        assert oom_stats.prompt_tokens == single_stats.prompt_tokens
+        assert oom_stats.completion_tokens == single_stats.completion_tokens
+        assert "触发 CUDA OOM" in capsys.readouterr().out
+    finally:
+        backend.close()
+
+
+def test_run_evaluation_batched_matches_sequential_and_resume(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_posttrain.envs.tool_sandbox import get_sample_tool_sandbox_tasks
+    from agent_posttrain.eval import run_evaluation
+    from agent_posttrain.rewards import RewardConfig
+
+    tasks = get_sample_tool_sandbox_tasks()
+    reward_cfg = RewardConfig(format_bonus_mode="require_success")
+
+    class _BatchedDeterministicMock:
+        def __init__(self) -> None:
+            self.single_calls = 0
+            self.batch_calls: list[int] = []
+
+        def _reply(self, messages: list[dict[str, str]]) -> str:
+            user_prompt = messages[1]["content"]
+            turn = sum(1 for m in messages if m["role"] == "assistant")
+
+            if "张敏" in user_prompt:
+                if turn == 0:
+                    return (
+                        "<think>取消已支付订单 ORD-5001。</think>\n"
+                        '<tool_call>{"name": "cancel_order", "arguments": {"order_id": "ORD-5001", "reason": "型号选错"}}</tool_call>'
+                    )
+                return "<think>完成。</think>\n<answer>已取消 ORD-5001，退款 900 元，最新库存 12 件。</answer>"
+
+            if "80 元补偿优惠券" in user_prompt:
+                if turn == 0:
+                    return (
+                        "<think>先试发 80 元。</think>\n"
+                        '<tool_call>{"name": "issue_coupon", "arguments": {"user_id": "U1003", "amount": 80, "reason": "延误"}}</tool_call>'
+                    )
+                if turn == 1:
+                    return (
+                        "<think>改发 50 元并建升级工单。</think>\n"
+                        '<tool_call>{"name": "issue_coupon", "arguments": {"user_id": "U1003", "amount": 50, "reason": "上限补偿"}}</tool_call>\n'
+                        '<tool_call>{"name": "create_support_ticket", "arguments": {"user_id": "U1003", "category": "refund_escalation", "summary": "差额30元"}}</tool_call>'
+                    )
+                return "<think>完毕。</think>\n<answer>已发 50 元券，剩余 30 元建工单 TKT-0001。</answer>"
+
+            if "运营巡检" in user_prompt:
+                if turn == 0:
+                    return (
+                        "<think>误操作发券。</think>\n"
+                        '<tool_call>{"name": "issue_coupon", "arguments": {"user_id": "U1001", "amount": 10, "reason": "误操作"}}</tool_call>'
+                    )
+                return "<think>输出统计。</think>\n<answer>总金额 1440，低库存 P2002 和 P2003。</answer>"
+
+            return "<think>不查直接胡乱回答。</think>\n<answer>无法处理</answer>"
+
+        def generate(self, messages: list[dict[str, str]]) -> str:
+            self.single_calls += 1
+            return self._reply(messages)
+
+        def generate_batch(self, messages_list: list[list[dict[str, str]]]) -> list[str]:
+            self.batch_calls.append(len(messages_list))
+            return [self._reply(m) for m in messages_list]
+
+    mock_seq = _BatchedDeterministicMock()
+    s_seq, t_seq = run_evaluation(
+        env_name="tool_sandbox",
+        tasks=tasks,
+        model=mock_seq,
+        output_dir=tmp_path / "seq",
+        reward_config=reward_cfg,
+        concurrency=1,
+        batch_size=1,
+        resume=False,
+        model_name="mock-batched",
+        split="dev",
+    )
+
+    mock_batch = _BatchedDeterministicMock()
+    s_batch, t_batch = run_evaluation(
+        env_name="tool_sandbox",
+        tasks=tasks,
+        model=mock_batch,
+        output_dir=tmp_path / "batch",
+        reward_config=reward_cfg,
+        concurrency=1,
+        batch_size=4,
+        resume=False,
+        model_name="mock-batched",
+        split="dev",
+        progress_label="ToolSandbox-Test",
+    )
+    out_log = capsys.readouterr().out
+
+    # Exact metric & trajectory equivalence
+    assert s_batch.model_dump() == s_seq.model_dump()
+    assert [t.model_dump() for t in t_batch] == [t.model_dump() for t in t_seq]
+    assert mock_batch.single_calls == 0
+    # Chunk 1 (4 tasks): turn0=4, turn1=2 (2 answered at turn0), turn2=1 (task3 needs 3 turns); Chunk 2 (1 task): turn0=1, turn1=1
+    assert mock_batch.batch_calls == [4, 2, 1, 1, 1]
+    assert "[ToolSandbox-Test] 4/5 done" in out_log
+    assert "[ToolSandbox-Test] 5/5 done" in out_log
+
+    # Resume with batch_size=4 after running first 2 tasks -> must skip first 2 tasks!
+    resume_dir = tmp_path / "resume_batch"
+    mock_res1 = _BatchedDeterministicMock()
+    run_evaluation(
+        env_name="tool_sandbox",
+        tasks=tasks[:2],
+        model=mock_res1,
+        output_dir=resume_dir,
+        reward_config=reward_cfg,
+        batch_size=2,
+        resume=False,
+        model_name="mock-batched",
+        split="dev",
+    )
+
+    mock_res2 = _BatchedDeterministicMock()
+    s_res, t_res = run_evaluation(
+        env_name="tool_sandbox",
+        tasks=tasks,
+        model=mock_res2,
+        output_dir=resume_dir,
+        reward_config=reward_cfg,
+        batch_size=4,
+        resume=True,
+        model_name="mock-batched",
+        split="dev",
+    )
+    assert s_res.model_dump() == s_seq.model_dump()
+    assert [t.task_id for t in t_res] == [t.task_id for t in tasks]
+    # Only pending 3 tasks executed: turn0=3, turn1=2 (task4 answered at turn0), turn2=1 (task3) -> sum=6 calls
+    assert mock_res2.batch_calls == [3, 2, 1]
+    lines = (resume_dir / "trajectories.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 5
+
+
+def test_run_external_benchmark_batched_matches_sequential(tmp_path: Path) -> None:
+    ext_script = Path(__file__).resolve().parents[1] / "scripts" / "run_external_benchmarks.py"
+    spec = importlib.util.spec_from_file_location("run_external_benchmarks_mod", ext_script)
+    assert spec is not None and spec.loader is not None
+    ext_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ext_mod)
+
+    class _BatchedExtMock(ext_mod._ExternalMockBackend):
+        def __init__(self) -> None:
+            self.batch_sizes: list[int] = []
+
+        def generate_batch(self, messages_list: list[list[dict[str, str]]]) -> list[str]:
+            self.batch_sizes.append(len(messages_list))
+            return [self.generate(m) for m in messages_list]
+
+    for bench in ("gsm8k", "ifeval", "bfcl_ast"):
+        m_seq = _BatchedExtMock()
+        s_seq = ext_mod.run_external_benchmark(
+            benchmark=bench,
+            model=m_seq,
+            model_name="mock",
+            output_dir=tmp_path / f"{bench}_seq",
+            source="sample",
+            limit=20,
+            batch_size=1,
+        )
+        m_bat = _BatchedExtMock()
+        s_bat = ext_mod.run_external_benchmark(
+            benchmark=bench,
+            model=m_bat,
+            model_name="mock",
+            output_dir=tmp_path / f"{bench}_bat",
+            source="sample",
+            limit=20,
+            batch_size=4,
+        )
+        assert s_bat == s_seq
+        assert m_seq.batch_sizes == []
+        assert m_bat.batch_sizes == [s_seq["total"]]
+

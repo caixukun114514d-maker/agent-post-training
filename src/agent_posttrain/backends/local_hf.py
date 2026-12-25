@@ -125,6 +125,19 @@ def _untie_lm_head_if_needed(base_model: Any, torch_module: Any) -> bool:
     return untied
 
 
+def _is_cuda_oom(exc: BaseException, torch_module: Any) -> bool:
+    """识别 PyTorch CUDA OutOfMemoryError 与显存不足 RuntimeError，触发安全折半降批。"""
+    cuda_mod = getattr(torch_module, "cuda", None)
+    oom_cls = getattr(cuda_mod, "OutOfMemoryError", None) if cuda_mod is not None else None
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        if "out of memory" in msg or "cuda error: out of memory" in msg:
+            return True
+    return False
+
+
 def _maybe_clear_cuda_cache(
     torch_module: Any,
     target_device: Any,
@@ -323,49 +336,41 @@ class LocalTransformersBackend:
                 cut_pos = pos
         return text[:cut_pos]
 
-    def generate(self, messages: list[dict[str, str]]) -> str:
-        torch = self._torch
-        prompt_text = self._render_prompt(messages)
-        prefilled_think = prompt_text.rstrip().endswith("<think>")
+    def _build_gen_kwargs(self) -> dict[str, Any]:
+        do_sample = self.config.temperature > 0.0
+        gen_kwargs: dict[str, Any] = {
+            "max_new_tokens": self.config.max_tokens,
+            "do_sample": do_sample,
+            "eos_token_id": self._stop_token_ids or self.tokenizer.eos_token_id,
+            "pad_token_id": self.tokenizer.pad_token_id,
+        }
+        if do_sample:
+            gen_kwargs["temperature"] = self.config.temperature
+            gen_kwargs["top_p"] = self.config.top_p
+        else:
+            # 避免 Qwen3 默认 generation_config 的采样参数在 greedy 模式下报警告
+            gen_kwargs["temperature"] = None
+            gen_kwargs["top_p"] = None
+            gen_kwargs["top_k"] = None
+        return gen_kwargs
 
-        with self._lock:
-            t0 = time.perf_counter()
-            inputs = self.tokenizer(prompt_text, return_tensors="pt", add_special_tokens=False)
-            target_device = next(self.model.parameters()).device
-            inputs = {k: v.to(target_device) for k, v in inputs.items()}
-            prompt_len = int(inputs["input_ids"].shape[1])
+    def _trim_batch_new_ids(self, raw_new_ids: list[int]) -> list[int]:
+        """截断批量生成中早停样本在首个停止 token 之后被补齐的 pad token，保证 token 统计与 bs=1 严格一致。"""
+        stop_ids = set(self._stop_token_ids)
+        if not stop_ids and self.tokenizer.eos_token_id is not None:
+            stop_ids.add(int(self.tokenizer.eos_token_id))
+        for idx, tok_id in enumerate(raw_new_ids):
+            if tok_id in stop_ids:
+                return raw_new_ids[: idx + 1]
+        pad_id = self.tokenizer.pad_token_id
+        if pad_id is not None:
+            end = len(raw_new_ids)
+            while end > 0 and raw_new_ids[end - 1] == int(pad_id):
+                end -= 1
+            return raw_new_ids[:end]
+        return raw_new_ids
 
-            do_sample = self.config.temperature > 0.0
-            gen_kwargs: dict[str, Any] = {
-                "max_new_tokens": self.config.max_tokens,
-                "do_sample": do_sample,
-                "eos_token_id": self._stop_token_ids or self.tokenizer.eos_token_id,
-                "pad_token_id": self.tokenizer.pad_token_id,
-            }
-            if do_sample:
-                gen_kwargs["temperature"] = self.config.temperature
-                gen_kwargs["top_p"] = self.config.top_p
-            else:
-                # 避免 Qwen3 默认 generation_config 的采样参数在 greedy 模式下报警告
-                gen_kwargs["temperature"] = None
-                gen_kwargs["top_p"] = None
-                gen_kwargs["top_k"] = None
-
-            with torch.inference_mode():
-                out_ids = self.model.generate(**inputs, **gen_kwargs)
-
-            new_ids = out_ids[0, prompt_len:].tolist()
-            del out_ids, inputs
-            _maybe_clear_cuda_cache(torch, target_device)
-            latency = time.perf_counter() - t0
-            comp_len = len(new_ids)
-
-            self._stats.num_calls += 1
-            self._stats.prompt_tokens += prompt_len
-            self._stats.completion_tokens += comp_len
-            self._stats.total_tokens += prompt_len + comp_len
-            self._stats.total_latency_sec = round(self._stats.total_latency_sec + latency, 6)
-
+    def _decode_and_postprocess(self, new_ids: list[int], *, prefilled_think: bool) -> str:
         text = self.tokenizer.decode(new_ids, skip_special_tokens=False)
         # 剔除末尾 `<|im_end|>` 等特殊结束符，保留业务标签 `<think>` / `<tool_call>` / `<answer>`
         for eos_str in ("<|im_end|>", "<|endoftext|>"):
@@ -379,6 +384,126 @@ class LocalTransformersBackend:
         elif prefilled_think and not text.lstrip().startswith("<think>"):
             text = f"<think>\n{text}"
         return text
+
+    def generate(self, messages: list[dict[str, str]]) -> str:
+        torch = self._torch
+        prompt_text = self._render_prompt(messages)
+        prefilled_think = prompt_text.rstrip().endswith("<think>")
+
+        with self._lock:
+            t0 = time.perf_counter()
+            inputs = self.tokenizer(prompt_text, return_tensors="pt", add_special_tokens=False)
+            target_device = next(self.model.parameters()).device
+            out_ids = None
+            try:
+                inputs = {k: v.to(target_device) for k, v in inputs.items()}
+                prompt_len = int(inputs["input_ids"].shape[1])
+                gen_kwargs = self._build_gen_kwargs()
+                with torch.inference_mode():
+                    out_ids = self.model.generate(**inputs, **gen_kwargs)
+                new_ids = out_ids[0, prompt_len:].tolist()
+            finally:
+                del out_ids, inputs
+
+            _maybe_clear_cuda_cache(torch, target_device)
+            latency = time.perf_counter() - t0
+            comp_len = len(new_ids)
+
+            self._stats.num_calls += 1
+            self._stats.prompt_tokens += prompt_len
+            self._stats.completion_tokens += comp_len
+            self._stats.total_tokens += prompt_len + comp_len
+            self._stats.total_latency_sec = round(self._stats.total_latency_sec + latency, 6)
+
+        return self._decode_and_postprocess(new_ids, prefilled_think=prefilled_think)
+
+    def _generate_batch_once(self, messages_list: list[list[dict[str, str]]]) -> list[str]:
+        torch = self._torch
+        prompts = [self._render_prompt(msgs) for msgs in messages_list]
+        prefilled_thinks = [p.rstrip().endswith("<think>") for p in prompts]
+
+        per_item_new_ids: list[list[int]] = []
+        with self._lock:
+            t0 = time.perf_counter()
+            if self.tokenizer.pad_token_id is None:
+                self.tokenizer.pad_token = self.tokenizer.eos_token
+            orig_padding_side = getattr(self.tokenizer, "padding_side", "right")
+            self.tokenizer.padding_side = "left"
+            try:
+                inputs = self.tokenizer(
+                    prompts,
+                    return_tensors="pt",
+                    padding=True,
+                    add_special_tokens=False,
+                )
+            finally:
+                self.tokenizer.padding_side = orig_padding_side
+
+            target_device = next(self.model.parameters()).device
+            out_ids = None
+            try:
+                inputs = {k: v.to(target_device) for k, v in inputs.items()}
+                padded_prompt_len = int(inputs["input_ids"].shape[1])
+                attn_mask = inputs.get("attention_mask")
+                if attn_mask is not None:
+                    prompt_lens = [int(attn_mask[i].sum().item()) for i in range(len(prompts))]
+                else:
+                    prompt_lens = [padded_prompt_len] * len(prompts)
+
+                gen_kwargs = self._build_gen_kwargs()
+                with torch.inference_mode():
+                    out_ids = self.model.generate(**inputs, **gen_kwargs)
+
+                for i in range(len(prompts)):
+                    raw_ids = out_ids[i, padded_prompt_len:].tolist()
+                    per_item_new_ids.append(self._trim_batch_new_ids(raw_ids))
+            finally:
+                del out_ids, inputs
+
+            _maybe_clear_cuda_cache(torch, target_device)
+            latency = time.perf_counter() - t0
+            total_prompt_tok = sum(prompt_lens)
+            total_comp_tok = sum(len(ids) for ids in per_item_new_ids)
+
+            self._stats.num_calls += len(prompts)
+            self._stats.prompt_tokens += total_prompt_tok
+            self._stats.completion_tokens += total_comp_tok
+            self._stats.total_tokens += total_prompt_tok + total_comp_tok
+            self._stats.total_latency_sec = round(self._stats.total_latency_sec + latency, 6)
+
+        return [
+            self._decode_and_postprocess(new_ids, prefilled_think=prefilled)
+            for new_ids, prefilled in zip(per_item_new_ids, prefilled_thinks)
+        ]
+
+    def generate_batch(self, messages_list: list[list[dict[str, str]]]) -> list[str]:
+        """
+        左填充批量贪心推理（100% 对齐单条 Phase 2 协议）：
+        - 与 generate() 共用相同模板渲染、贪心参数、stop 停词截断与统计口径
+        - 若单批触发 CUDA OOM，自动清理显存并递归折半拆分直至 bs=1，确保长上下文评测永不崩溃
+        """
+        if not messages_list:
+            return []
+        if len(messages_list) == 1:
+            return [self.generate(messages_list[0])]
+
+        try:
+            return self._generate_batch_once(messages_list)
+        except Exception as exc:
+            if not _is_cuda_oom(exc, self._torch):
+                raise
+            gc.collect()
+            if self._torch.cuda.is_available():
+                self._torch.cuda.empty_cache()
+            mid = len(messages_list) // 2
+            print(
+                f"[LocalTransformersBackend] Batch size {len(messages_list)} 触发 CUDA OOM，"
+                f"自动折半拆分为 {mid} + {len(messages_list) - mid} 重试...",
+                flush=True,
+            )
+            left = self.generate_batch(messages_list[:mid])
+            right = self.generate_batch(messages_list[mid:])
+            return left + right
 
     def snapshot_stats(self) -> BackendStats:
         with self._lock:

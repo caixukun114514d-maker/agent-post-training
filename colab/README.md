@@ -34,9 +34,9 @@ Upload the generated `.zip` from `outputs/colab_bundle/` via **either** channel:
 1. Open [`colab/run_agent_posttrain_colab.ipynb`](run_agent_posttrain_colab.ipynb) in [Google Colab](https://colab.research.google.com) (note: existing `colab/agent_post_training_colab.ipynb` remains untouched for the scratch-retrain flow).
 2. Select **Runtime → Change runtime type → GPU** (recommended order: **A100** → **L4** → **T4**).
 3. Run cells in order:
-   - **Cell 1**: Auto-detects GPU tier (`A100/H100` / `L4` / `T4`), sets `HF_HUB_ENABLE_HF_TRANSFER=1`, and optionally mounts Google Drive (`USE_DRIVE = True`) for disconnect-safe syncing.
-   - **Cell 2**: Downloads & unpacks the bundle (default `BUNDLE_SOURCE = "url"` via `curl -fL` from GitHub Release; also supports `"drive"`, `"upload"`, `"git"`), installs Colab-safe Linux GPU packages without touching Colab's CUDA PyTorch (Python 3.12 & 3.13 compatible), rebuilds `dense.faiss` on GPU if omitted, and runs `pytest -q`.
-   - **Cell 3**: Runs Stage 5B unified 7-benchmark evaluation across all 5 RLVR models (`grpo`, `dr_grpo`, `dapo`, `gspo`, `gigpo`) with `--resume --skip-if-done` and syncs each finished `outputs/eval/<tag>/` immediately to Drive/persist storage.
+   - **Cell 1**: Auto-detects GPU tier (`A100/H100` / `L4` / `T4`), configures batched greedy eval (`EVAL_BATCH_SIZE` = `24` / `12` / `4` / `1`), defines live-streaming `_run_stream()`, sets `HF_HUB_ENABLE_HF_TRANSFER=1`, and optionally mounts Google Drive (`USE_DRIVE = True`) for disconnect-safe syncing.
+   - **Cell 2**: Downloads & unpacks the bundle (default `BUNDLE_SOURCE = "url"` via `curl -fL` from GitHub Release; also supports `"drive"`, `"upload"`, `"git"`), overlays latest `origin/main` `src/scripts/configs/tests` via `SYNC_LATEST_CODE_FROM_GIT = True` (so code updates apply without re-uploading the 1.41 GiB adapter zip), installs Colab-safe Linux GPU packages without touching Colab's CUDA PyTorch (Python 3.12 & 3.13 compatible), rebuilds `dense.faiss` on GPU if omitted, and runs `pytest -q`.
+   - **Cell 3**: Runs batched Stage 5B unified 7-benchmark evaluation (`--batch-size`, automatic CUDA OOM half-splitting, live streamed chunk progress) across all 5 RLVR models (`grpo`, `dr_grpo`, `dapo`, `gspo`, `gigpo`) with `--resume --skip-if-done` and syncs each finished `outputs/eval/<tag>/` immediately to Drive/persist storage.
    - **Cell 4 *(optional)***: Flip `RUN_STAGE5A_RETRAIN = True` (with `RL_STEPS = 12` or `6`) to retrain all 5 RLVR algorithms on Colab GPU and re-evaluate them.
 
 ### Step 3 — Generate 10-Model Report & Sync Results Back Locally
@@ -49,8 +49,9 @@ Extract `colab_results_stage5b.zip` into your local `agent-post-training/` direc
 
 ## GPU Auto-Configuration Matrix
 
-| Colab GPU | VRAM | Eval `torch_dtype` | Eval `4-bit` | `--dense-device` | Stage 5A Retrain `4-bit` | Default `RL_STEPS` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **A100 / H100** | 40–80 GB | `bfloat16` | `False` | `cuda` | `False` | `12` |
-| **L4** | 24 GB | `bfloat16` | `False` | `cuda` | `True` | `12` |
-| **T4** (Turing SM 7.5) | 16 GB | `float16` | `False` *(~9.5 GB merged; set `True` for 4-bit)* | `cpu` | `True` | `6` |
+| Colab GPU | VRAM | Eval `torch_dtype` | Eval `--batch-size` | Eval `4-bit` | `--dense-device` | Stage 5A Retrain `4-bit` | Default `RL_STEPS` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **A100 / H100** | 40–80 GB | `bfloat16` | `24` | `False` | `cuda` | `False` | `12` |
+| **L4** | 24 GB | `bfloat16` | `12` | `False` | `cuda` | `True` | `12` |
+| **T4** (Turing SM 7.5) | 16 GB | `float16` | `4` | `False` *(~9.5 GB merged; set `True` for 4-bit)* | `cpu` | `True` | `6` |
+| **CPU** *(fallback)* | — | `float32` | `1` | `False` | `cpu` | `False` | `6` |

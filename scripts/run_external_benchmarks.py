@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,38 @@ def _load_gsm8k_samples(source: str, limit: int) -> list[GSM8KSample]:
     return items
 
 
+def _generate_all(
+    model: Any,
+    messages_list: list[list[dict[str, str]]],
+    *,
+    batch_size: int,
+    label: str,
+) -> list[str]:
+    if not messages_list:
+        return []
+    use_batched = batch_size > 1 and callable(getattr(model, "generate_batch", None))
+    if not use_batched:
+        return [model.generate(msgs) for msgs in messages_list]
+
+    outputs: list[str] = []
+    t0 = time.perf_counter()
+    total = len(messages_list)
+    for start in range(0, total, batch_size):
+        chunk = messages_list[start : start + batch_size]
+        chunk_out = model.generate_batch(chunk)
+        if len(chunk_out) != len(chunk):
+            raise RuntimeError(
+                f"generate_batch 返回数量不匹配：期望 {len(chunk)}，实际 {len(chunk_out)}"
+            )
+        outputs.extend(chunk_out)
+        if total > batch_size:
+            print(
+                f"  [External:{label}] {len(outputs)}/{total} done | elapsed={time.perf_counter() - t0:.1f}s",
+                flush=True,
+            )
+    return outputs
+
+
 def run_external_benchmark(
     *,
     benchmark: str,
@@ -84,23 +117,28 @@ def run_external_benchmark(
     output_dir: str | Path,
     source: str = "sample",
     limit: int = 100,
+    batch_size: int = 1,
 ) -> dict[str, Any]:
+    if batch_size < 1:
+        raise ValueError("batch_size 必须 >= 1")
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, Any]] = []
 
     if benchmark == "gsm8k":
         samples = _load_gsm8k_samples(source, limit)
-        for s in samples:
-            raw = model.generate(
-                [
-                    {
-                        "role": "system",
-                        "content": "Solve the math problem step by step and put the final numeric answer inside <answer>...</answer>.",
-                    },
-                    {"role": "user", "content": s.question},
-                ]
-            )
+        prompts = [
+            [
+                {
+                    "role": "system",
+                    "content": "Solve the math problem step by step and put the final numeric answer inside <answer>...</answer>.",
+                },
+                {"role": "user", "content": s.question},
+            ]
+            for s in samples
+        ]
+        raws = _generate_all(model, prompts, batch_size=batch_size, label="GSM8K")
+        for s, raw in zip(samples, raws):
             ok, pred = verify_gsm8k_answer(raw, s.ground_truth_number)
             records.append(
                 {
@@ -113,8 +151,9 @@ def run_external_benchmark(
             )
     elif benchmark == "ifeval":
         samples_if = get_sample_ifeval_tasks()[:limit]
-        for s in samples_if:
-            raw = model.generate([{"role": "user", "content": s.prompt}])
+        prompts = [[{"role": "user", "content": s.prompt}] for s in samples_if]
+        raws = _generate_all(model, prompts, batch_size=batch_size, label="IFEval")
+        for s, raw in zip(samples_if, raws):
             ok, detail = verify_ifeval_constraints(raw, s.constraints)
             records.append(
                 {
@@ -126,18 +165,22 @@ def run_external_benchmark(
             )
     elif benchmark == "bfcl_ast":
         samples_bf = get_sample_bfcl_ast_tasks()[:limit]
-        for s in samples_bf:
-            sys_prompt = render_system_prompt(
-                domain_instruction="根据用户意图选择最准确的工具与参数完成调用。",
-                tools=s.tools,
-                max_turns=3,
-            )
-            raw = model.generate(
-                [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": s.prompt},
-                ]
-            )
+        prompts = [
+            [
+                {
+                    "role": "system",
+                    "content": render_system_prompt(
+                        domain_instruction="根据用户意图选择最准确的工具与参数完成调用。",
+                        tools=s.tools,
+                        max_turns=3,
+                    ),
+                },
+                {"role": "user", "content": s.prompt},
+            ]
+            for s in samples_bf
+        ]
+        raws = _generate_all(model, prompts, batch_size=batch_size, label="BFCL-AST")
+        for s, raw in zip(samples_bf, raws):
             ok, detail = evaluate_bfcl_response_text(raw, s)
             records.append(
                 {
@@ -187,6 +230,7 @@ def main() -> None:
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--limit", type=int, default=100)
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--output-dir", default=str(project_root / "outputs" / "eval" / "external"))
     args = parser.parse_args()
 
@@ -235,6 +279,7 @@ def main() -> None:
             output_dir=args.output_dir,
             source=args.source,
             limit=args.limit,
+            batch_size=args.batch_size,
         )
     finally:
         if backend_to_close is not None:
