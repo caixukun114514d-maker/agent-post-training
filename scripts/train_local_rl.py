@@ -263,8 +263,10 @@ def main() -> None:
         batch_tasks = rng.sample(tasks, k=min(args.prompts_per_step, len(tasks)))
         trajs: list[Trajectory] = []
 
-        # Stage 1: 在线多轮 Rollout（切 eval + 开 KV Cache 加速）
+        # Stage 1: 在线多轮 Rollout（关闭梯度检查点 + 切 eval + 开 KV Cache 提速 3-4x）
         model.eval()
+        if hasattr(model, "gradient_checkpointing_disable"):
+            model.gradient_checkpointing_disable()
         model.config.use_cache = True
         for task in batch_tasks:
             for _ in range(args.group_size):
@@ -360,8 +362,10 @@ def main() -> None:
             sm_i = torch.tensor([mask_i[1:]], dtype=torch.float32, device=device)
             old_lps[i] = _sequence_token_logprobs(model, ids_i, sm_i, device, grad_enabled=False).detach()
 
-        # Stage 4: 在线策略更新（切 train + 关闭 KV Cache + 梯度检查点省显存）
+        # Stage 4: 在线策略更新（切 train + 关闭 KV Cache + 重新启用梯度检查点省显存）
         model.config.use_cache = False
+        if hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
         model.train()
         loss_metrics_list = []
 
