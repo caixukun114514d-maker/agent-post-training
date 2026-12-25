@@ -115,8 +115,14 @@ def main() -> None:
     parser.add_argument(
         "--think-tag-weight",
         type=float,
-        default=10.0,
-        help="对 <think> / </think> 协议标签施加的局部交叉熵权重（默认 10.0，1.0 表示关闭加权）",
+        default=15.0,
+        help="对 <think> / </think> 协议标签施加的局部交叉熵权重（默认 15.0，1.0 表示关闭加权）",
+    )
+    parser.add_argument(
+        "--lm-head-lr-mult",
+        type=float,
+        default=3.0,
+        help="当 --include-lm-head true 时，为 lm_head LoRA 施加的差分学习率倍数（加速打破非思考基座 -11.6 logit 抑制）",
     )
     parser.add_argument("--max-steps", type=int, default=0, help=">0 时提前截断最大优化步数（冒烟调试用）")
     parser.add_argument("--limit", type=int, default=None, help="仅读取前 N 条样本")
@@ -195,8 +201,20 @@ def main() -> None:
                 token_weight_map[int(ids[0])] = float(args.think_tag_weight)
         print(f"[SFT] 控制标签局部加权已开启: {token_weight_map}", flush=True)
 
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
+    backbone_params = []
+    lm_head_params = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if "lm_head" in name:
+            lm_head_params.append(p)
+        else:
+            backbone_params.append(p)
+    trainable_params = backbone_params + lm_head_params
+    param_groups = [{"params": backbone_params, "lr": args.lr}]
+    if lm_head_params:
+        param_groups.append({"params": lm_head_params, "lr": args.lr * args.lm_head_lr_mult})
+    optimizer = torch.optim.AdamW(param_groups, lr=args.lr, weight_decay=0.01)
 
     steps_per_epoch = max(1, math.ceil(len(samples) / args.grad_accum))
     total_opt_steps = steps_per_epoch * args.epochs
