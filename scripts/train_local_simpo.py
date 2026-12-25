@@ -23,6 +23,7 @@ from peft import PeftModel, prepare_model_for_kbit_training
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, get_cosine_schedule_with_warmup
 
 from agent_posttrain.harness.masking import messages_to_qwen_token_loss_mask
+from agent_posttrain.harness.memory_efficient_loss import chunked_masked_token_logprobs
 
 
 def _load_dpo_pairs(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
@@ -45,14 +46,8 @@ def _avg_assistant_logprob(
     device: torch.device,
 ) -> torch.Tensor:
     ids_t = torch.tensor([input_ids], dtype=torch.long, device=device)
-    mask_t = torch.tensor([loss_mask], dtype=torch.float32, device=device)
-    outputs = model(input_ids=ids_t, attention_mask=torch.ones_like(ids_t))
-    logits = outputs.logits[:, :-1, :]
-    target = ids_t[:, 1:]
-    shift_mask = mask_t[:, 1:]
-
-    log_probs = F.log_softmax(logits.float(), dim=-1)
-    tok_lp = log_probs.gather(-1, target.unsqueeze(-1)).squeeze(-1)
+    shift_mask = torch.tensor([loss_mask[1:]], dtype=torch.float32, device=device)
+    tok_lp = chunked_masked_token_logprobs(model, ids_t, shift_mask, grad_enabled=True, chunk_size=256)
     denom = shift_mask.sum().clamp_min(1.0)
     return (tok_lp * shift_mask).sum() / denom
 

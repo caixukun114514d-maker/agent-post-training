@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, get_cosine_schedule_with_warmup
 
 from agent_posttrain.harness.masking import messages_to_qwen_token_loss_mask
+from agent_posttrain.harness.memory_efficient_loss import chunked_masked_ce_backward
 
 
 def _load_sft_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
@@ -204,23 +204,19 @@ def main() -> None:
         for idx, sample in enumerate(epoch_samples, start=1):
             input_ids = torch.tensor([sample["input_ids"]], dtype=torch.long, device=device)
             labels = torch.tensor([sample["labels"]], dtype=torch.long, device=device)
-            attention_mask = torch.ones_like(input_ids)
 
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-            logits = outputs.logits[:, :-1, :].contiguous()
-            shift_labels = labels[:, 1:].contiguous()
-            loss = F.cross_entropy(
-                logits.view(-1, logits.size(-1)),
-                shift_labels.view(-1),
-                ignore_index=-100,
+            # 按当前累积窗口真实样本数缩放，确保满批与尾批梯度尺度完全一致；
+            # 使用分块 lm_head 交叉熵，将 Qwen3 151K 词表峰值显存从 ~7GB 压降至 ~155MB（消除 12GB WDDM 换页降速）
+            denom = args.grad_accum if idx <= num_full_batches else (len(epoch_samples) - num_full_batches)
+            loss_val = chunked_masked_ce_backward(
+                model,
+                input_ids,
+                labels,
+                loss_scale=1.0 / float(denom),
+                chunk_size=256,
             )
 
-            # 按当前累积窗口真实样本数缩放，确保满批与尾批梯度尺度完全一致
-            denom = args.grad_accum if idx <= num_full_batches else (len(epoch_samples) - num_full_batches)
-            scaled_loss = loss / float(denom)
-            scaled_loss.backward()
-
-            accum_loss += float(loss.detach().item())
+            accum_loss += loss_val
             accum_count += 1
             accum_sup_tokens += int(sample["supervised_tokens"])
 

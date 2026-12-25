@@ -25,6 +25,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 from agent_posttrain.eval import load_tasks_from_jsonl
 from agent_posttrain.harness.masking import messages_to_qwen_token_loss_mask, trajectory_to_messages
+from agent_posttrain.harness.memory_efficient_loss import chunked_masked_token_logprobs
 from agent_posttrain.protocol.schema import Trajectory
 from agent_posttrain.rewards import RewardConfig
 from agent_posttrain.rl import (
@@ -80,18 +81,15 @@ def _generate_one_turn(
 def _sequence_token_logprobs(
     model: Any,
     input_ids: list[int],
+    shift_mask: torch.Tensor,
     device: torch.device,
     *,
     grad_enabled: bool,
 ) -> torch.Tensor:
     ids_t = torch.tensor([input_ids], dtype=torch.long, device=device)
-    ctx = torch.enable_grad() if grad_enabled else torch.no_grad()
-    with ctx:
-        logits = model(input_ids=ids_t, attention_mask=torch.ones_like(ids_t)).logits[:, :-1, :]
-        target = ids_t[:, 1:]
-        lp = F.log_softmax(logits.float(), dim=-1)
-        tok_lp = lp.gather(-1, target.unsqueeze(-1)).squeeze(-1)
-    return tok_lp
+    return chunked_masked_token_logprobs(
+        model, ids_t, shift_mask, grad_enabled=grad_enabled, chunk_size=256
+    )
 
 
 def _expand_gigpo_step_adv_to_tokens(
@@ -321,13 +319,14 @@ def main() -> None:
         else:
             adv_all = compute_vanilla_grpo_advantages(rewards, group_ids)
 
-        # Stage 3: 缓存 old_logprobs（严格不带梯度）
+        # Stage 3: 缓存 old_logprobs（严格不带梯度，分块防显存峰值）
         old_lps: dict[int, torch.Tensor] = {}
         for i in kept_idx:
             ids_i, mask_i = encoded_seqs[i]
             if sum(mask_i) == 0:
                 continue
-            old_lps[i] = _sequence_token_logprobs(model, ids_i, device, grad_enabled=False).detach()
+            sm_i = torch.tensor([mask_i[1:]], dtype=torch.float32, device=device)
+            old_lps[i] = _sequence_token_logprobs(model, ids_i, sm_i, device, grad_enabled=False).detach()
 
         # Stage 4: 在线策略更新（切 train + 关闭 KV Cache + 梯度检查点省显存）
         model.config.use_cache = False
@@ -353,7 +352,7 @@ def main() -> None:
                     shift_adv = torch.tensor([float(adv_all[i].item())], dtype=torch.float32, device=device)
 
                 shift_mask = torch.tensor([mask_i[1:]], dtype=torch.float32, device=device)
-                new_lp = _sequence_token_logprobs(model, ids_i, device, grad_enabled=True)
+                new_lp = _sequence_token_logprobs(model, ids_i, shift_mask, device, grad_enabled=True)
                 old_lp = old_lps[i]
 
                 if args.algo == "gspo":

@@ -175,6 +175,12 @@ class LocalTransformersBackend:
                 out_ids = self.model.generate(**inputs, **gen_kwargs)
 
             new_ids = out_ids[0, prompt_len:].tolist()
+            del out_ids, inputs
+            if torch.cuda.is_available():
+                # 防止 12GB 显存下 PyTorch 缓存碎片越过 Windows WDDM 临界线触发系统内存换页（降速 3–5x）
+                total_mem = torch.cuda.get_device_properties(0).total_memory
+                if torch.cuda.memory_reserved() > int(total_mem * 0.78):
+                    torch.cuda.empty_cache()
             latency = time.perf_counter() - t0
             comp_len = len(new_ids)
 
