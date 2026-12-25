@@ -25,6 +25,7 @@ def build_colab_bundle(root: Path, out_zip: Path) -> tuple[int, float]:
     ]
     include_files = [
         "pyproject.toml",
+        "README.md",
         "data/research/corpus.jsonl",
         "data/processed/dual_domain_sft/sft_curated.jsonl",
         "data/processed/rl_dual_domain_golden_pool.jsonl",
