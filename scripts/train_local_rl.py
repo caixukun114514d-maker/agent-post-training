@@ -205,12 +205,18 @@ def main() -> None:
         lora_cfg = LoraConfig(
             r=32,
             lora_alpha=64,
-            lora_dropout=0.05,
+            lora_dropout=0.0,
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
             bias="none",
             task_type="CAUSAL_LM",
         )
         model = get_peft_model(base, lora_cfg)
+
+    # RL 阶段关闭所有 Dropout，确保 old_logprobs（eval）与 new_logprobs（train）在未更新前 ratio 严格为 1.0，
+    # 防止 GSPO 等窄裁剪（3e-4/4e-4）被随机 dropout 噪声误裁。
+    for module in model.modules():
+        if isinstance(module, torch.nn.Dropout):
+            module.p = 0.0
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
