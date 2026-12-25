@@ -152,21 +152,30 @@ def main() -> None:
 
     print("[SFT] 数据编码统计:", json.dumps(data_meta, ensure_ascii=False), flush=True)
 
+    import transformers
+
+    tf_major = int(str(transformers.__version__).split(".")[0])
+    compute_dtype = (
+        torch.bfloat16
+        if (torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
     model_kwargs: dict[str, Any] = {
         "trust_remote_code": True,
         "low_cpu_mem_usage": True,
-        "use_kernels": False,
     }
+    if tf_major >= 5:
+        model_kwargs["use_kernels"] = False
     if args.load_in_4bit:
         model_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=compute_dtype,
         )
         model_kwargs["device_map"] = "auto"
     else:
-        model_kwargs["dtype"] = torch.bfloat16
+        model_kwargs["dtype" if tf_major >= 5 else "torch_dtype"] = compute_dtype
         model_kwargs["device_map"] = "cuda" if torch.cuda.is_available() else "cpu"
 
     print(f"[SFT] 加载基座权重 (4bit={args.load_in_4bit})...", flush=True)
@@ -307,14 +316,14 @@ def main() -> None:
                     break
 
         ep_dir = out_dir / f"epoch_{epoch}"
-        model.save_pretrained(ep_dir)
+        model.save_pretrained(ep_dir, save_embedding_layers=False)
         tokenizer.save_pretrained(ep_dir)
         print(f"[SFT] Saved Epoch {epoch} adapter -> {ep_dir}", flush=True)
         if stop_training:
             break
 
     final_dir = out_dir / "final"
-    model.save_pretrained(final_dir)
+    model.save_pretrained(final_dir, save_embedding_layers=False)
     tokenizer.save_pretrained(final_dir)
 
     meta_out = {

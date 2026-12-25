@@ -59,6 +59,7 @@ def main() -> None:
     parser.add_argument("--gsm8k-source", choices=["hf", "sample"], default="hf")
     parser.add_argument("--skip-research", action="store_true")
     parser.add_argument("--skip-external", action="store_true")
+    parser.add_argument("--dense-device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
@@ -142,7 +143,18 @@ def main() -> None:
             bm25 = BM25Retriever(docs)
             dense_dir = root / "data" / "research" / "dense_index"
             if (dense_dir / "dense.faiss").exists():
-                dense = DenseVectorRetriever.load(dense_dir, docs, device="cpu")
+                if args.dense_device == "auto":
+                    import torch
+
+                    vram_gb = (
+                        torch.cuda.get_device_properties(0).total_memory / (1024**3)
+                        if torch.cuda.is_available()
+                        else 0.0
+                    )
+                    dense_dev = "cuda" if vram_gb >= 15.0 else "cpu"
+                else:
+                    dense_dev = args.dense_device
+                dense = DenseVectorRetriever.load(dense_dir, docs, device=dense_dev)
                 hybrid_retriever: Any = HybridRRFRetriever(bm25, dense_search_fn=dense.search)
                 retriever_mode = "hybrid_bm25_faiss_rrf"
             else:

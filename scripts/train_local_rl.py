@@ -174,6 +174,8 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=6)
     parser.add_argument("--lr", type=float, default=1.5e-5)
     parser.add_argument("--format-bonus-mode", choices=["always", "require_positive_outcome", "require_success"], default="require_positive_outcome")
+    parser.add_argument("--dense-device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--freeze-lm-head", action="store_true", help="RL 阶段冻结 lm_head LoRA 权重以保护 SFT 习得的标签边界与 OOD 词表分布")
     parser.add_argument("--seed", type=int, default=2026)
     args = parser.parse_args()
 
@@ -201,7 +203,16 @@ def main() -> None:
         docs = load_jsonl_corpus(corpus_p)
         bm25 = BM25Retriever(docs)
         if args.dense_index and (Path(args.dense_index) / "dense.faiss").exists():
-            dense = DenseVectorRetriever.load(args.dense_index, docs, device="cpu")
+            if args.dense_device == "auto":
+                vram_gb = (
+                    torch.cuda.get_device_properties(0).total_memory / (1024**3)
+                    if torch.cuda.is_available()
+                    else 0.0
+                )
+                dense_dev = "cuda" if vram_gb >= 15.0 else "cpu"
+            else:
+                dense_dev = args.dense_device
+            dense = DenseVectorRetriever.load(args.dense_index, docs, device=dense_dev)
             retriever: Any = HybridRRFRetriever(bm25, dense_search_fn=dense.search)
         else:
             retriever = bm25
@@ -223,21 +234,30 @@ def main() -> None:
         if len(ids) == 1 and ids[0] not in stop_ids:
             stop_ids.append(int(ids[0]))
 
+    import transformers
+
+    tf_major = int(str(transformers.__version__).split(".")[0])
+    compute_dtype = (
+        torch.bfloat16
+        if (torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
     model_kwargs: dict[str, Any] = {
         "trust_remote_code": True,
         "low_cpu_mem_usage": True,
-        "use_kernels": False,
     }
+    if tf_major >= 5:
+        model_kwargs["use_kernels"] = False
     if args.load_in_4bit:
         model_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_compute_dtype=compute_dtype,
         )
         model_kwargs["device_map"] = "auto"
     else:
-        model_kwargs["dtype"] = torch.bfloat16
+        model_kwargs["dtype" if tf_major >= 5 else "torch_dtype"] = compute_dtype
         model_kwargs["device_map"] = "cuda" if torch.cuda.is_available() else "cpu"
 
     base = AutoModelForCausalLM.from_pretrained(args.model, **model_kwargs)
@@ -265,6 +285,14 @@ def main() -> None:
     for module in model.modules():
         if isinstance(module, torch.nn.Dropout):
             module.p = 0.0
+
+    if args.freeze_lm_head:
+        frozen_cnt = 0
+        for name, param in model.named_parameters():
+            if "lm_head" in name and param.requires_grad:
+                param.requires_grad = False
+                frozen_cnt += 1
+        print(f"[RL:{args.algo}] 已冻结 lm_head LoRA 参数 ({frozen_cnt} tensors)，仅更新 Transformer 主干 LoRA", flush=True)
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
@@ -466,7 +494,7 @@ def main() -> None:
         )
 
     final_dir = out_dir / "final"
-    model.save_pretrained(final_dir)
+    model.save_pretrained(final_dir, save_embedding_layers=False)
     tokenizer.save_pretrained(final_dir)
     print(f"[RL:{args.algo}] 训练完成 -> {final_dir} (耗时 {time.perf_counter() - t0:.1f}s)", flush=True)
 

@@ -43,6 +43,7 @@ class LocalTransformersBackend:
         self._stats = BackendStats()
 
         import torch
+        import transformers
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         dtype_map = {
@@ -50,7 +51,20 @@ class LocalTransformersBackend:
             "float16": torch.float16,
             "float32": torch.float32,
         }
-        torch_dtype = dtype_map.get(config.torch_dtype.lower(), torch.bfloat16)
+        if config.torch_dtype.lower() == "auto":
+            torch_dtype = (
+                torch.bfloat16
+                if (torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+                else torch.float16
+            )
+        else:
+            torch_dtype = dtype_map.get(config.torch_dtype.lower(), torch.bfloat16)
+            if (
+                torch_dtype == torch.bfloat16
+                and torch.cuda.is_available()
+                and not torch.cuda.is_bf16_supported()
+            ):
+                torch_dtype = torch.float16
 
         self.tokenizer = AutoTokenizer.from_pretrained(
             config.model,
@@ -59,11 +73,13 @@ class LocalTransformersBackend:
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
+        tf_major = int(str(transformers.__version__).split(".")[0])
         model_kwargs: dict[str, Any] = {
             "trust_remote_code": config.trust_remote_code,
             "low_cpu_mem_usage": True,
-            "use_kernels": False,
         }
+        if tf_major >= 5:
+            model_kwargs["use_kernels"] = False
         if config.load_in_4bit:
             from transformers import BitsAndBytesConfig
 
@@ -75,7 +91,7 @@ class LocalTransformersBackend:
             )
             model_kwargs["device_map"] = "auto"
         else:
-            model_kwargs["dtype"] = torch_dtype
+            model_kwargs["dtype" if tf_major >= 5 else "torch_dtype"] = torch_dtype
             if config.device == "cuda" and torch.cuda.is_available():
                 model_kwargs["device_map"] = "cuda"
             else:
