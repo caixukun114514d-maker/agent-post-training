@@ -103,7 +103,7 @@ flowchart LR
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [实验总报告 (`EXPERIMENT_MASTER_REPORT.md`)](outputs/eval/EXPERIMENT_MASTER_REPORT.md) | 自动生成的 10 模型全量成绩单、消融对比表与完整图表汇总 |
+| [实验总报告 (`EXPERIMENT_MASTER_REPORT.md`)](docs/EXPERIMENT_MASTER_REPORT.md) | 自动生成的 10 模型全量成绩单、消融对比表与完整图表汇总 |
 | [实战排障复盘手册 (`debug_postmortem.md`)](docs/debug_postmortem.md) | 6 大真实工程深坑 STAR 复盘（151K 显存、`<think>` 共线性、观察掩码悖论、RL 陷阱、跨平台与 Colab L4 迁移） |
 | [真实轨迹反差案例 (`case_studies.md`)](docs/case_studies.md) | 4 组原始多轮轨迹对照（报错自恢复、OOD Schema 接地、`python_calc(0)` 死循环消除、跨数据集多跳推理） |
 | [简历模板与面试追问手册 (`resume_and_interview_pack.md`)](docs/resume_and_interview_pack.md) | 后训练算法 / AI Agent 双赛道简历 STAR 写法 + 12 道资深面试官硬核 QA + 3 分钟口述讲稿 |
@@ -171,6 +171,7 @@ data/
   research/                          24,668 篇多跳语料与 FAISS Dense 索引
   processed/                         RFT 清洗后的双域 SFT (128)、偏好对 (38) 与 RL 黄金题池 (24)
 docs/
+  EXPERIMENT_MASTER_REPORT.md        10 模型全量实测总报告与 300dpi 图表汇总
   figures/                           300dpi 科研级实验对比图与训练曲线 PNG
   debug_postmortem.md                6 大真实工程排障 STAR 复盘手册
   case_studies.md                    4 组真实多轮轨迹对照案例分析
