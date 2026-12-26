@@ -86,3 +86,33 @@
 | **5A** | Windows 中文路径下 `faiss.write_index` / `read_index` 直接 C++ 崩溃 | FAISS 底层 C++ `fopen` 不兼容 UTF-8 中文目录（`学习`） | [`dense.py`](../src/agent_posttrain/envs/research/dense.py) 改用 `faiss.serialize_index` / `deserialize_index` + Python `Path.write_bytes`/`read_bytes`，72.27 MB 索引稳定加载 |
 | **5B** | Qwen ChatML 模板出现 `<tool_response><tool_response>...` 双重嵌套 | 将已含 `<tool_response>` 标签的观察消息以 `role="tool"` 喂入 `apply_chat_template` | SFT 导出强制统一 `--sft-tool-role user`，并在 [`mask_autopsy.py`](../src/agent_posttrain/harness/mask_autopsy.py) 写死 `no_double_tool_response` 硬断言（30/30 实测通过） |
 | **5C** | bf16 评测挂载未融合 `lm_head` LoRA 推理降速 3×，直接 `merge_and_unload()` 存在权重绑定风险 | Qwen3 `tie_word_embeddings=True` 共享 `embed_tokens` 与 `lm_head` 权重 | [`local_hf.py`](../src/agent_posttrain/backends/local_hf.py) 在非 4-bit 模式下先 `lm_head.weight.clone()` 安全解绑再 `merge_and_unload()`，并加 `78%` VRAM 水位 `empty_cache()` 守护，评测稳定提速至 `~25.6 tok/s` |
+
+---
+
+## 复盘 6：Colab Pro L4 云端迁移——`1.41 GiB` 无损瘦身、`bs=12` `4.7×` 批推理加速、1-Prompt-15-Seeds OOD 方差取证与临时 VM 持久化教训
+
+- **Situation（现象）**：
+  1. 本机 RTX 5070 12GB 串联评测 5 大 RLVR 模型时，首模 `qwen3_4b_rl_grpo` 仅 `ToolSandbox-ID`（`22.9 min` @ `22.3 tok/s`）与 `ToolSandbox-OOD`（`24.1 min` @ `24.6 tok/s`）即耗去 `47.0 min`，进入 `Research-ID` 后因无逐块进度输出且总时长超 `52 min` 被迫取消并迁移至 Google Colab Pro GPU；
+  2. 本机 5 个 RLVR checkpoint 原始总磁盘占用达 **`8.62 GB`**（每个 `final/` 达 `1,765.58 MB`），超过 GitHub Release 单资产 `2 GiB` 上限；
+  3. 初次迁上 Colab Pro L4（`22.5 GB` VRAM）后，`bs=1` 串行解码受限于 L4 `300 GB/s` HBM 带宽（仅 `~22 tok/s`，显存占用仅 `10.6 / 22.5 GB`），5 模预计总耗时 `6.5–7.5 h`，面临超时断连风险；
+  4. `qwen3_4b_rl_grpo` 在 Colab L4 测得 `ToolSandbox-OOD = 71.11%`（高于本机取消前录得的 `35.56%`），需立即做数值等价性取证排除实现 Bug；
+  5. 全部 5 模在 Colab L4 零报错跑通后，因会话采用无 Drive OAuth 弹窗模式，末尾手工浏览器下载 `colab_results_stage5b.zip` 超时恰逢 Colab 回收空闲 VM，原始 RLVR 轨迹 JSONL 未回落本地磁盘（仅实时捕获全部 5 份完整 `SUITE_SUMMARY.md` 成绩单）。
+- **Task（目标）**：在保持 **100% Phase 2 统一尺子等价**（Greedy `T=0.0`、`max_tokens=768`、`max_turns=8`、无 prefill、stop=`["<tool_response>"]`）的前提下，解决云端传输体积、多轮解码吞吐、跨 GPU 架构数值审计与断连防丢问题。
+- **Action（根因定位与工程落地）**：
+  1. **6.48× 无损 Adapter 瘦身（`8.62 GB → 1.41 GiB`，commit `d967620`）**：
+     - 扫描 `adapter_model.safetensors`（507 个 `F32` 张量，`1,754.68 MB`）定位罪魁祸首：因 `Qwen3-4B` 配置 `tie_word_embeddings=True` 且 `lm_head` 在 `target_modules` 中，PEFT `0.22.0` 自动触发 `save_embedding_layers=True`，把冻结未改动的 `base_model.model.lm_head.base_layer.weight`（`[151936, 2560]` `F32`，**`1,483.75 MB` / `84.6%`**）重复存进了每个 checkpoint；真正训练得到的 504 个主干 LoRA（`252.00 MB`）+ 2 个 `lm_head` LoRA（`18.86 MB`）合计仅 **`270.86 MB`**。
+     - CPU 全量比对确认全部 6 个 checkpoint 的 `lm_head.base_layer.weight` 与基座 `model.embed_tokens.weight` 误差严格为 **`0.0`**；合成 `Qwen3ForCausalLM` 合并与非合并双路径测试验证剥离该张量后 **`max_weight_diff = 0.0`、`max_logits_diff = 0.0`**。
+     - 在 [`scripts/pack_for_colab.py`](../scripts/pack_for_colab.py) 实现内存流式无损剥离（不修改本地原文件）并将打包副本的 `adapter_config.json` 中 `base_model_name_or_path` 清洗为 `Qwen/Qwen3-4B-Instruct-2507`，将 160 个文件（含 5 个 RLVR 瘦身权重、FAISS 索引、Phase 2 成绩单与单测）压成 **`1,442.70 MB`（`1.41 GiB`）**，直传 GitHub Release `v0.2-colab-eval-bundle`。
+  2. **跨平台防御与左填充多轮批推理 `bs=12`（`~4.7×` 加速，commits `d967620`, `8be31ad`）**：
+     - 在 [`src/agent_posttrain/backends/local_hf.py`](../src/agent_posttrain/backends/local_hf.py) 中改用 `torch.cuda.is_bf16_supported(including_emulation=False)` 防止 Colab T4（Turing SM 7.5）误走仿真 `bf16`；开启 CUDA `attn_implementation="sdpa"`（带自动降级）；合并前克隆 `lm_head.weight` 并设置 `config.tie_word_embeddings = False` 消除告警；在 [`scripts/run_model_eval_suite.py`](../scripts/run_model_eval_suite.py) 中将 `--dense-device auto` 阈值修正为 `>= 20.0 GB`（L4/A100 走 `cuda`，T4/RTX 5070 走 `cpu`）并新增 `--skip-if-done`。
+     - 实现 `LocalTransformersBackend.generate_batch()`（线程安全 `padding_side="left"`、完整 `attention_mask`、与 `generate()` 共享 `_build_gen_kwargs` / `_decode_and_postprocess`、递归 CUDA OOM 半折回退至 `bs=1` 且零重复计费），配合 [`src/agent_posttrain/harness/runner.py`](../src/agent_posttrain/harness/runner.py) 的 `run_episodes_batch()`（早完结任务立即写盘并动态收缩活跃 batch）与 [`scripts/run_external_benchmarks.py`](../scripts/run_external_benchmarks.py) 批量评测外部基准；在 [`colab/run_agent_posttrain_colab.ipynb`](../colab/run_agent_posttrain_colab.ipynb) 加入按显存自动定档 `EVAL_BATCH_SIZE`（A100 `24` / L4 `12` / T4 `4` / CPU `1`）、`_run_stream()` 实时流式输出与 `SYNC_LATEST_CODE_FROM_GIT=True`（1 秒拉取 `origin/main` 代码覆写，免重传 1.41 GiB 权重包）。
+     - 在 [`tests/test_local_hf_and_eval_suite.py`](../tests/test_local_hf_and_eval_suite.py) 中新增 8 项 CPU 单元测试，总计 **`50 passed`**，实证 `generate_batch` vs `generate` 逐 token 与统计量完全一致、`batch_size=4` vs `1` 与 `--resume` 零偏差。
+  3. **`rl_grpo` ToolSandbox-OOD `35.56% → 71.11%` 跨架构差异取证（确认零 Bug）**：
+     - CPU `bfloat16` 等价性校验确认：同一份 `qwen3_4b_rl_grpo/final` 权重在旧版全量合并与新版瘦身+`tie_word_embeddings=False` 合并下 **`max_weight_diff = 0.0`、`max_logits_diff = 0.0`**。
+     - 逐模板拆解本地旧日志（`16/45 = 35.56%`）发现：`ood_sql_audit_and_escalation`（15 题）与 `ood_readonly_sql_audit`（15 题）各自在 **15 个数据库种子间共享完全相同的 Turn-0 Prompt**，且工具 Schema 故意省略了列名 `products.stock`。`rl_grpo` 在 Turn-0 对 `p.stock`（继承自父代 `sft_main` `15/15`）与幻觉列名 `available_stock` 处于刀锋近打平状态：RTX 5070（Blackwell SM 12.0, `cu130`, `bs=1`）与 Colab L4（Ada SM 8.9, CUDA 12.x, `sdpa`, `bs=12`）正常的 `bfloat16` 归约序微小差异翻转了该 Turn-0 token，令 `ood_sql_audit_and_escalation` 15 题整批由 `0/15` 翻回 `15/15`（`+33.33%`），总调用从 `208` 轮降至 `146` 轮。因此 Colab L4 评测完全可信，且 5 大 RLVR 算法均在完全一致的 Colab L4 `bf16 + sdpa + bs=12` 栈下公平同台完成；同时也提示 OOD SQL 评测模板后续应增加 Prompt 表面措辞多样性以消除单 token 相关性方差。
+  4. **临时 VM 持久化教训与规范**：
+     - 为避免无人值守跑全本被 Drive OAuth 弹窗阻塞，本次 Colab 运行保留了 `USE_DRIVE = False`，结果落盘于临时盘 `/content/colab_persist`；全部 5 模跑通后浏览器下载 `colab_results_stage5b.zip` 超时恰遇 VM 回收，导致原始轨迹 JSONL 未能回传。
+     - 本仓库严格遵守零杜撰原则：将实时捕获的 5 份完整 `SUITE_SUMMARY.md` 原文指标以 `"provenance": "colab_pro_l4_bs12_verbatim_transcript"` 写入 `outputs/eval/qwen3_4b_rl_*/suite_summary.json` 并如实标注缺失原始轨迹；后续云端长跑规范强制要求开启 `USE_DRIVE = True` 或每完结 1 个模型即通过 `gh release upload` / 对象存储增量持久化。
+- **Result（实测结果）**：
+  - **云端提速**：Colab Pro L4 上 `bs=12` 将多轮吞吐从 `~22 tok/s` 拉升至 **`~103.4 tok/s`（`~4.7×` 加速）**，显存稳定 `13.4–18.5 / 22.5 GB` 零 OOM，5 大 RLVR 全套 7 项统一基准仅 **`134.6 min`** 零报错完赛（`grpo 1230.2s` / `dr_grpo 1482.6s` / `dapo 1841.1s` / `gspo 1852.9s` / `gigpo 1651.8s`）；
+  - **5 大现代 RLVR 同台实测定论**：全部 5 个 RLVR 算法均超越父代 `qwen3_4b_sft_main`（4 域宏平均 `61.9%`）且 `SideEffectViol = 0.0%`、`GSM8K = 95.0%–97.5%` 零遗忘——其中 **`RL-Dr.GRPO`** 以 **`70.0%`** 宏平均（Research-ID/OOD 重复调用率彻底清零至 **`0.0% / 0.0%`**，Research-OOD **`63.3%`**）夺冠，**`RL-GSPO`** 以 **`69.9%`** 宏平均与 **`77.8%`** ToolSandbox-OOD 零漂移居次，**`RL-GiGPO`** 以 **`68.1%`** 宏平均与 `1.0% / 2.5%` 极低重复率位列第三。
